@@ -1,0 +1,114 @@
+import mongoose from 'mongoose';
+
+/**
+ * Scan model — represents a chest X-ray uploaded for a patient.
+ * Files are stored in MongoDB GridFS (bucket: "xrays").
+ */
+const ScanSchema = new mongoose.Schema(
+  {
+    // Link to the patient this scan belongs to
+    patientId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Patient',
+      required: true,
+      index: true,
+    },
+
+    // GridFS file ID for the original X-ray image
+    fileId: {
+      type: mongoose.Schema.Types.ObjectId,
+      required: true,
+    },
+
+    // GridFS file ID for Grad-CAM heatmap (populated by Stage 5 ML service)
+    heatmapFileId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
+
+    // Original filename as uploaded
+    originalFilename: {
+      type: String,
+      required: true,
+      trim: true,
+    },
+
+    // MIME type of the uploaded image
+    mimeType: {
+      type: String,
+      enum: ['image/jpeg', 'image/png', 'image/webp', 'application/dicom'],
+      required: true,
+    },
+
+    // File size in bytes
+    fileSize: {
+      type: Number,
+      required: true,
+    },
+
+    // Scan status lifecycle
+    status: {
+      type: String,
+      enum: ['uploaded', 'queued', 'processing', 'complete', 'failed'],
+      default: 'uploaded',
+      index: true,
+    },
+
+    // Image dimensions (populated after upload/processing)
+    dimensions: {
+      width: { type: Number, default: null },
+      height: { type: Number, default: null },
+    },
+
+    // Clinical context notes provided at upload time
+    clinicalNotes: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+
+    // Reference to the user who uploaded this scan
+    uploadedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      required: true,
+    },
+
+    // ML prediction results from external Colab/API (Stage 5)
+    prediction: {
+      conditions: [
+        {
+          name: String,
+          confidence: Number,
+        },
+      ],
+      overallConfidence: { type: Number, default: null },
+      modelVersion: { type: String, default: null },
+      processedAt: { type: Date, default: null },
+      provider: { type: String, default: null }, // e.g., 'colab-ngrok'
+    },
+  },
+  {
+    timestamps: true,
+    toJSON: { virtuals: true },
+    toObject: { virtuals: true },
+  }
+);
+
+// Virtual: image URL (relative path frontend can use)
+ScanSchema.virtual('imageUrl').get(function () {
+  return `/api/v1/scans/${this._id}/image`;
+});
+
+// Virtual: heatmap URL (available after Stage 5 ML processing)
+ScanSchema.virtual('heatmapUrl').get(function () {
+  return this.heatmapFileId ? `/api/v1/scans/${this._id}/heatmap` : null;
+});
+
+// Indexes for common query patterns
+ScanSchema.index({ patientId: 1, createdAt: -1 });
+ScanSchema.index({ status: 1, createdAt: -1 });
+ScanSchema.index({ uploadedBy: 1 });
+
+const Scan = mongoose.model('Scan', ScanSchema);
+export default Scan;

@@ -1,0 +1,3 @@
+# Model checkpoints directory
+# Saved during training — excluded from Git via .gitignore.
+# Format: checkpoint_epoch{N}_auc{score}.pth

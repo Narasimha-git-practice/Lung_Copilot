@@ -1,0 +1,3 @@
+# Production model directory
+# Final production-ready model weights — excluded from Git.
+# These are served by the FastAPI backend via PredictionService.

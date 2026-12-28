@@ -1,0 +1,17 @@
+node_modules
+**/node_modules
+npm-debug.log*
+.env
+.env.local
+coverage
+dist
+build
+*.log
+.venv
+venv
+.pytest_cache
+app
+__pycache__
+requirements.txt
+*.py
+
