@@ -1,242 +1,172 @@
-/**
- * Settings — Clinical system configuration and practitioner preferences.
- * Styled in Sage Green & Warm White healthcare theme.
- */
-import { useState } from 'react'
-import {
-  User, Shield, Bell, Database, Save, CheckCircle,
-  Sliders, Lock, HardDrive, Cpu, Hospital, Check
-} from 'lucide-react'
-import Navbar from '../../components/common/Navbar'
+import { useState, useEffect } from 'react'
+import { Save, User, Shield, Cpu, Check, AlertCircle } from 'lucide-react'
 import { useAuth } from '../../context/AuthContext'
+import { authApi, predictionsApi } from '../../services/api'
+import { usePageHeader } from '../../components/common/PageHeaderContext'
 
 export default function Settings() {
-  const { user } = useAuth()
-  const [saved, setSaved] = useState(false)
-  const [form, setForm] = useState({
-    name: user?.name || 'Dr. Priyadarshini Iyer, MD, DM',
-    email: user?.email || 'p.iyer@cauverypulmonary.in',
-    department: user?.department || 'Pulmonology',
-    role: user?.role || 'Doctor / Senior Pulmonologist',
-    notifications: true,
-    autoAnnotate: true,
-    dicomCompression: 'Lossless JPEG-LS',
-    inferenceThreshold: '0.85',
-  })
+  usePageHeader('Physician Settings', '/doctor/dashboard')
+  const { user, updateUser } = useAuth()
 
-  const handleSave = () => {
-    setSaved(true)
-    setTimeout(() => setSaved(false), 2500)
+  const [form, setForm] = useState({
+    name: user?.name || '',
+    department: user?.department || 'Pulmonology',
+    specialization: user?.specialization || '',
+  })
+  const [aiStatus, setAiStatus] = useState(null)
+  const [saving, setSaving] = useState(false)
+  const [saved, setSaved] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (user) {
+      setForm({
+        name: user.name || '',
+        department: user.department || 'Pulmonology',
+        specialization: user.specialization || '',
+      })
+    }
+    predictionsApi
+      .status()
+      .then((res) => setAiStatus(res.data))
+      .catch(() => {})
+  }, [user])
+
+  const handleSave = async (e) => {
+    e.preventDefault()
+    setError('')
+    setSaved(false)
+    setSaving(true)
+
+    try {
+      const res = await authApi.updateProfile({
+        name: form.name.trim(),
+        department: form.department,
+        specialization: form.specialization.trim(),
+      })
+      if (res.data?.success && res.data?.user) {
+        updateUser(res.data.user)
+        setSaved(true)
+      }
+    } catch (err) {
+      setError(err.response?.data?.message || 'Failed to save physician profile settings.')
+    } finally {
+      setSaving(false)
+    }
   }
 
   return (
-    <div className="flex flex-col h-full bg-[#FAFAF5]">
-      <Navbar title="Clinical Settings & System Configuration" />
+    <div className="p-4 sm:p-6 max-w-4xl space-y-6 animate-fade-in">
+      {saved && (
+        <div className="p-3 bg-pale-green border border-sage-200 text-forest text-sm rounded-xl flex items-center gap-2">
+          <Check className="w-4 h-4 text-sage-600" />
+          <span>Physician profile updated successfully.</span>
+        </div>
+      )}
 
-      <div className="flex-1 overflow-y-auto p-6 md:p-8">
-        <div className="max-w-3xl mx-auto space-y-6 animate-fade-in">
+      {error && (
+        <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 text-sm rounded-xl flex items-center gap-2">
+          <AlertCircle className="w-4 h-4" />
+          <span>{error}</span>
+        </div>
+      )}
 
-          {/* Clinician Profile */}
-          <div className="bg-white border border-[#E8EDE5] rounded-2xl p-6 shadow-sm">
-            <div className="flex items-center gap-3 mb-5 pb-3 border-b border-[#E8EDE5]">
-              <div className="w-9 h-9 rounded-xl bg-[#E8F0E5] text-[#4D7C5B] flex items-center justify-center font-bold">
-                <User className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="text-base font-semibold text-[#29382E]">Physician Profile</h3>
-                <p className="text-xs text-[#5E6B60]">Manage practitioner identification and department assignments</p>
-              </div>
+      <form onSubmit={handleSave} className="space-y-6">
+        <div className="card p-5 bg-white border border-warm-300 space-y-4">
+          <div className="flex items-center gap-3 pb-3 border-b border-warm-200">
+            <div className="w-9 h-9 rounded-xl bg-sage-100 text-sage-600 flex items-center justify-center">
+              <User className="w-5 h-5" />
             </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div>
-                <label className="input-label text-[#29382E] font-medium text-xs mb-1.5 block">Full Name & Credentials</label>
-                <input
-                  className="input w-full bg-white border border-[#C9D6C5] text-[#29382E] rounded-xl px-3.5 py-2.5 text-sm focus:border-[#4D7C5B] focus:ring-1 focus:ring-[#4D7C5B] outline-none"
-                  value={form.name}
-                  onChange={e => setForm(f => ({ ...f, name: e.target.value }))}
-                />
-              </div>
-
-              <div>
-                <label className="input-label text-[#29382E] font-medium text-xs mb-1.5 block">Hospital Email Address</label>
-                <input
-                  className="input w-full bg-[#F3F5EF] border border-[#E8EDE5] text-[#5E6B60] rounded-xl px-3.5 py-2.5 text-sm cursor-not-allowed"
-                  value={form.email}
-                  disabled
-                />
-              </div>
-
-              <div>
-                <label className="input-label text-[#29382E] font-medium text-xs mb-1.5 block">Clinical Department</label>
-                <select
-                  className="input w-full bg-white border border-[#C9D6C5] text-[#29382E] rounded-xl px-3.5 py-2.5 text-sm focus:border-[#4D7C5B] focus:ring-1 focus:ring-[#4D7C5B] outline-none"
-                  value={form.department}
-                  onChange={e => setForm(f => ({ ...f, department: e.target.value }))}
-                >
-                  {['Pulmonology', 'Cardiothoracic Medicine', 'Thoracic Oncology', 'Emergency Medicine', 'Critical Care'].map(d => (
-                    <option key={d} value={d}>{d}</option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="input-label text-[#29382E] font-medium text-xs mb-1.5 block">Access Tier / Privilege</label>
-                <div className="flex items-center gap-2 px-3.5 py-2.5 bg-[#E8F0E5] border border-[#DCE5D8] rounded-xl text-xs font-semibold text-[#29382E]">
-                  <Shield className="w-4 h-4 text-[#4D7C5B]" />
-                  <span>Licensed Attending Physician / Full Clinical Read-Write</span>
-                </div>
-              </div>
+            <div>
+              <h2 className="text-base font-bold text-forest">Clinician Profile</h2>
+              <p className="text-xs text-text-secondary">Persisted to your physician account</p>
             </div>
           </div>
 
-          {/* Diagnostic & PACS Engine Configuration */}
-          <div className="bg-white border border-[#E8EDE5] rounded-2xl p-6 shadow-sm">
-            <div className="flex items-center gap-3 mb-5 pb-3 border-b border-[#E8EDE5]">
-              <div className="w-9 h-9 rounded-xl bg-[#E8F0E5] text-[#4D7C5B] flex items-center justify-center font-bold">
-                <Cpu className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="text-base font-semibold text-[#29382E]">Diagnostic & Inference Engine</h3>
-                <p className="text-xs text-[#5E6B60]">AI model thresholds and PACS image pipeline defaults</p>
-              </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="input-label">Full Name *</label>
+              <input
+                type="text"
+                required
+                value={form.name}
+                onChange={(e) => {
+                  setForm((f) => ({ ...f, name: e.target.value }))
+                  setSaved(false)
+                }}
+              />
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div>
-                <label className="input-label text-[#29382E] font-medium text-xs mb-1.5 block">Sensitivity Cutoff Threshold</label>
-                <select
-                  className="input w-full bg-white border border-[#C9D6C5] text-[#29382E] rounded-xl px-3.5 py-2.5 text-sm focus:border-[#4D7C5B] focus:ring-1 focus:ring-[#4D7C5B] outline-none"
-                  value={form.inferenceThreshold}
-                  onChange={e => setForm(f => ({ ...f, inferenceThreshold: e.target.value }))}
-                >
-                  <option value="0.90">90% Confidence (Strict Specificity)</option>
-                  <option value="0.85">85% Confidence (Recommended Standard)</option>
-                  <option value="0.75">75% Confidence (High Sensitivity Screening)</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="input-label text-[#29382E] font-medium text-xs mb-1.5 block">DICOM Image Storage Compression</label>
-                <select
-                  className="input w-full bg-white border border-[#C9D6C5] text-[#29382E] rounded-xl px-3.5 py-2.5 text-sm focus:border-[#4D7C5B] focus:ring-1 focus:ring-[#4D7C5B] outline-none"
-                  value={form.dicomCompression}
-                  onChange={e => setForm(f => ({ ...f, dicomCompression: e.target.value }))}
-                >
-                  <option value="Lossless JPEG-LS">Lossless JPEG-LS (Standard PACS)</option>
-                  <option value="Uncompressed RAW">Uncompressed RAW 16-bit</option>
-                  <option value="High-Density RLE">High-Density RLE</option>
-                </select>
-              </div>
+            <div>
+              <label className="input-label">License Number (Admin Managed)</label>
+              <input
+                type="text"
+                disabled
+                value={user?.licenseNumber || 'Not listed'}
+                className="bg-warm-50 text-text-muted cursor-not-allowed"
+              />
             </div>
 
-            <div className="mt-4 pt-4 border-t border-[#E8EDE5] flex items-center justify-between">
-              <div>
-                <p className="text-sm font-medium text-[#29382E]">Automatic Lesion Bounding Boxes</p>
-                <p className="text-xs text-[#5E6B60]">Overlay detected pulmonary opacity contours automatically upon study load</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setForm(f => ({ ...f, autoAnnotate: !f.autoAnnotate }))}
-                className={`w-12 h-6 rounded-full transition-colors relative flex items-center p-0.5 cursor-pointer ${
-                  form.autoAnnotate ? 'bg-[#4D7C5B]' : 'bg-[#DCE5D8]'
-                }`}
+            <div>
+              <label className="input-label">Clinical Department</label>
+              <select
+                value={form.department}
+                onChange={(e) => {
+                  setForm((f) => ({ ...f, department: e.target.value }))
+                  setSaved(false)
+                }}
               >
-                <span
-                  className={`w-5 h-5 rounded-full bg-white shadow-sm transition-transform duration-200 transform ${
-                    form.autoAnnotate ? 'translate-x-6' : 'translate-x-0'
-                  }`}
-                />
-              </button>
+                {['Pulmonology', 'Cardiothoracic Medicine', 'Thoracic Oncology', 'Emergency Medicine', 'Critical Care'].map((d) => (
+                  <option key={d} value={d}>{d}</option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="input-label">Specialization</label>
+              <input
+                type="text"
+                value={form.specialization}
+                onChange={(e) => {
+                  setForm((f) => ({ ...f, specialization: e.target.value }))
+                  setSaved(false)
+                }}
+              />
             </div>
           </div>
 
-          {/* Clinical Notifications */}
-          <div className="bg-white border border-[#E8EDE5] rounded-2xl p-6 shadow-sm">
-            <div className="flex items-center gap-3 mb-5 pb-3 border-b border-[#E8EDE5]">
-              <div className="w-9 h-9 rounded-xl bg-[#E8F0E5] text-[#4D7C5B] flex items-center justify-center font-bold">
-                <Bell className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="text-base font-semibold text-[#29382E]">Clinical Alert Notifications</h3>
-                <p className="text-xs text-[#5E6B60]">Instant pager and in-app alerts for critical findings</p>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-sm font-medium text-[#29382E]">Critical Lesion & STAT Alerts</p>
-                <p className="text-xs text-[#5E6B60]">Push real-time alert for malignancy likelihood &gt; 80% or urgent tension pneumothorax</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setForm(f => ({ ...f, notifications: !f.notifications }))}
-                className={`w-12 h-6 rounded-full transition-colors relative flex items-center p-0.5 cursor-pointer ${
-                  form.notifications ? 'bg-[#4D7C5B]' : 'bg-[#DCE5D8]'
-                }`}
-              >
-                <span
-                  className={`w-5 h-5 rounded-full bg-white shadow-sm transition-transform duration-200 transform ${
-                    form.notifications ? 'translate-x-6' : 'translate-x-0'
-                  }`}
-                />
-              </button>
-            </div>
+          <div className="flex items-center gap-2 px-3.5 py-2.5 bg-sage-50 border border-sage-200 rounded-xl text-xs font-semibold text-forest">
+            <Shield className="w-4 h-4 text-sage-600" />
+            <span>Attending Physician · Authorized Chart & Report Signing</span>
           </div>
+        </div>
 
-          {/* Hospital Infrastructure & Compliance */}
-          <div className="bg-white border border-[#E8EDE5] rounded-2xl p-6 shadow-sm">
-            <div className="flex items-center gap-3 mb-5 pb-3 border-b border-[#E8EDE5]">
-              <div className="w-9 h-9 rounded-xl bg-[#E8F0E5] text-[#4D7C5B] flex items-center justify-center font-bold">
-                <Database className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="text-base font-semibold text-[#29382E]">Hospital PACS & Infrastructure Information</h3>
-                <p className="text-xs text-[#5E6B60]">Validated clinical microservices, secure database, and compliance specs</p>
-              </div>
-            </div>
+        <div className="flex justify-end">
+          <button type="submit" disabled={saving} className="btn-primary min-h-[44px] text-sm font-semibold px-5">
+            <Save className="w-4 h-4" />
+            <span>{saving ? 'Saving...' : 'Save Settings'}</span>
+          </button>
+        </div>
+      </form>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {[
-                ['PACS Core Server',      'Node.js 20 Express / REST Gateway'],
-                ['Imaging Storage',       'MongoDB Atlas GridFS (Chunked Binary)'],
-                ['Client PACS Workstation', 'React 18 + Vite (Sage Health Theme)'],
-                ['Identity & Security',   'HMAC-SHA256 JWT with Role RBAC'],
-                ['AI Inference Engine',   'ResNet-50 / DenseNet-121 Hybrid Core'],
-                ['Regulatory Compliance', 'HIPAA Security Rule / HITECH Compliant'],
-              ].map(([k, v]) => (
-                <div key={k} className="p-3 bg-[#FAFAF5] border border-[#E8EDE5] rounded-xl flex flex-col">
-                  <span className="text-[11px] font-medium text-[#788278] uppercase tracking-wider">{k}</span>
-                  <span className="text-xs font-semibold text-[#29382E] mt-0.5">{v}</span>
-                </div>
-              ))}
-            </div>
+      <div className="card p-5 bg-white border border-warm-300 space-y-3">
+        <div className="flex items-center gap-2.5">
+          <Cpu className="w-4 h-4 text-sage-600" />
+          <h3 className="text-sm font-bold text-forest">AI Provider Readiness (Read-Only)</h3>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          <div className="p-3 bg-warm-50 rounded-xl border border-warm-200 flex justify-between">
+            <span>DenseNet-121 Inference</span>
+            <span className={`badge ${aiStatus?.densenetConfigured ? 'badge-green' : 'badge-amber'}`}>
+              {aiStatus?.densenetConfigured ? 'Configured' : 'not_configured'}
+            </span>
           </div>
-
-          {/* Action Button */}
-          <div className="pt-2">
-            <button
-              onClick={handleSave}
-              className={`w-full py-3.5 px-6 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 transition-all shadow-sm ${
-                saved
-                  ? 'bg-[#357A4A] text-white'
-                  : 'bg-[#4D7C5B] hover:bg-[#3D6349] text-white active:scale-[0.99]'
-              }`}
-            >
-              {saved ? (
-                <>
-                  <CheckCircle className="w-5 h-5 text-white" />
-                  <span>Clinical Settings Saved & Synchronized</span>
-                </>
-              ) : (
-                <>
-                  <Save className="w-5 h-5 text-white" />
-                  <span>Save Configuration Changes</span>
-                </>
-              )}
-            </button>
+          <div className="p-3 bg-warm-50 rounded-xl border border-warm-200 flex justify-between">
+            <span>Medical VQA</span>
+            <span className={`badge ${aiStatus?.vqaConfigured ? 'badge-green' : 'badge-amber'}`}>
+              {aiStatus?.vqaConfigured ? 'Configured' : 'not_configured'}
+            </span>
           </div>
-
         </div>
       </div>
     </div>

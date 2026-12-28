@@ -2,7 +2,7 @@ import { NavLink, useNavigate } from 'react-router-dom'
 import {
   LayoutDashboard, Users, ScanLine, FileText,
   MessageSquare, Stethoscope, LogOut, Settings,
-  ChevronRight, Activity, Brain, Shield,
+  ChevronRight, Activity, Brain,
 } from 'lucide-react'
 import { useAuth } from '../../context/AuthContext'
 

@@ -1,37 +1,49 @@
-import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom'
+import { BrowserRouter as Router, Routes, Route, Navigate, useParams } from 'react-router-dom'
 import { AuthProvider, useAuth } from './context/AuthContext'
 import ProtectedRoute from './components/common/ProtectedRoute'
 
-// Auth pages
+// Role shells (each renders a single header, responsive drawer/sidebar, and <Outlet />)
+import AdminLayout from './layouts/AdminLayout'
+import DoctorLayout from './layouts/DoctorLayout'
+import PatientLayout from './layouts/PatientLayout'
+
+// Auth & Error pages
 import Login from './pages/auth/Login'
 import Register from './pages/auth/Register'
+import NotFoundPage from './pages/common/NotFoundPage'
 
 // Admin pages
 import AdminDashboard from './pages/admin/AdminDashboard'
 import ManageDoctors from './pages/admin/ManageDoctors'
 import ManagePatients from './pages/admin/ManagePatients'
 import ExaminationRequestsAdmin from './pages/admin/ExaminationRequestsAdmin'
+import AdminReportsOverview from './pages/admin/AdminReportsOverview'
+import AdminNotifications from './pages/admin/AdminNotifications'
 import AuditLogs from './pages/admin/AuditLogs'
 import AdminSettings from './pages/admin/AdminSettings'
 
 // Doctor pages
 import DoctorDashboard from './pages/doctor/DoctorDashboard'
 import MyPatients from './pages/doctor/MyPatients'
+import PatientChart from './pages/doctor/PatientChart'
+import PatientChartOverview from './pages/doctor/PatientChartOverview'
+import PatientChartScans from './pages/doctor/PatientChartScans'
 import PatientRequests from './pages/doctor/PatientRequests'
 import DoctorUploadXray from './pages/doctor/UploadXray'
 import MedicalRecords from './pages/doctor/MedicalRecords'
 import DoctorReports from './pages/doctor/Reports'
 import DoctorNotifications from './pages/doctor/DoctorNotifications'
+import Settings from './pages/settings/Settings'
 
-// Shared / Clinical Existing Pages
+// Shared Clinical Study Pages
 import Scans from './pages/scans/Scans'
 import ScanAnalysis from './pages/scans/ScanAnalysis'
 import AIAnalysis from './pages/analysis/AIAnalysis'
 import VQA from './pages/vqa/VQA'
-import Settings from './pages/settings/Settings'
-import PatientDetails from './pages/patients/PatientDetails'
+import DiagnosticReport from './pages/reports/DiagnosticReport'
 
 // Patient pages
+import PatientHome from './pages/patient/PatientHome'
 import PatientProfile from './pages/patient/PatientProfile'
 import FindDoctors from './pages/patient/FindDoctors'
 import MyExaminationRequests from './pages/patient/MyExaminationRequests'
@@ -42,38 +54,71 @@ import AIChatAssistant from './pages/patient/AIChatAssistant'
 import ChatHistory from './pages/patient/ChatHistory'
 import PatientNotifications from './pages/patient/PatientNotifications'
 
-// Layouts
-import AdminLayout from './layouts/AdminLayout'
-import DoctorLayout from './layouts/DoctorLayout'
-
-/**
- * RoleBasedRedirect — redirects authenticated users to their primary dashboard.
- */
 function RoleBasedRedirect() {
   const { user, isAuthenticated, loading } = useAuth()
-
   if (loading) return null
-
-  if (!isAuthenticated || !user) {
-    return <Navigate to="/login" replace />
-  }
-
-  if (user.role === 'admin') {
-    return <Navigate to="/admin/dashboard" replace />
-  }
-  if (user.role === 'doctor') {
-    return <Navigate to="/doctor/dashboard" replace />
-  }
-  if (user.role === 'patient') {
-    return <Navigate to="/patient/profile" replace />
-  }
-
+  if (!isAuthenticated || !user) return <Navigate to="/login" replace />
+  if (user.role === 'admin') return <Navigate to="/admin/dashboard" replace />
+  if (user.role === 'doctor') return <Navigate to="/doctor/dashboard" replace />
+  if (user.role === 'patient') return <Navigate to="/patient/home" replace />
   return <Navigate to="/login" replace />
 }
 
-/**
- * App — root component with React Router and AuthProvider.
- */
+function LegacyPatientsRedirect() {
+  const { user } = useAuth()
+  if (user?.role === 'admin') return <Navigate to="/admin/patients" replace />
+  if (user?.role === 'doctor') return <Navigate to="/doctor/my-patients" replace />
+  return <Navigate to="/patient/home" replace />
+}
+
+function LegacyPatientDetailRedirect() {
+  const { id } = useParams()
+  const { user } = useAuth()
+  if (user?.role === 'doctor' && id) return <Navigate to={`/doctor/patients/${id}/overview`} replace />
+  if (user?.role === 'admin') return <Navigate to="/admin/patients" replace />
+  return <Navigate to="/patient/home" replace />
+}
+
+function LegacyScansRedirect() {
+  const { user } = useAuth()
+  if (user?.role === 'admin') return <Navigate to="/admin/scans" replace />
+  if (user?.role === 'doctor') return <Navigate to="/doctor/scan-history" replace />
+  return <Navigate to="/patient/my-results" replace />
+}
+
+function LegacyScanDetailRedirect() {
+  const { id } = useParams()
+  const { user } = useAuth()
+  if (user?.role === 'patient' && id) return <Navigate to={`/patient/scans/${id}`} replace />
+  if (user?.role === 'admin' && id) return <Navigate to={`/admin/scans/${id}`} replace />
+  return <ScanAnalysis />
+}
+
+function LegacyReportDetailRedirect() {
+  const { user } = useAuth()
+  const Wrapper =
+    user?.role === 'admin'
+      ? AdminLayout
+      : user?.role === 'patient'
+        ? PatientLayout
+        : DoctorLayout
+  return (
+    <Wrapper>
+      <DiagnosticReport />
+    </Wrapper>
+  )
+}
+
+function DoctorNestedChartStudy() {
+  const { patientId, scanId } = useParams()
+  return <ScanAnalysis scanIdOverride={scanId} patientIdContext={patientId} />
+}
+
+function DoctorNestedChartVqa() {
+  const { patientId, scanId } = useParams()
+  return <VQA scanIdOverride={scanId} patientIdContext={patientId} />
+}
+
 function App() {
   return (
     <AuthProvider>
@@ -82,279 +127,130 @@ function App() {
           {/* Public Auth Routes */}
           <Route path="/login" element={<Login />} />
           <Route path="/register" element={<Register />} />
-
-          {/* Root Redirect based on user role */}
           <Route path="/" element={<RoleBasedRedirect />} />
           <Route path="/dashboard" element={<RoleBasedRedirect />} />
 
-          {/* ══════════════════════════════════════════════════════
-              A. ADMIN ROUTES (allowedRoles=['admin'])
-             ══════════════════════════════════════════════════════ */}
+          {/* ── A. ADMIN SHELL & NESTED ROUTES ── */}
           <Route
-            path="/admin/dashboard"
+            path="/admin"
             element={
               <ProtectedRoute allowedRoles={['admin']}>
-                <AdminDashboard />
+                <AdminLayout />
               </ProtectedRoute>
             }
-          />
-          <Route
-            path="/admin/doctors"
-            element={
-              <ProtectedRoute allowedRoles={['admin']}>
-                <ManageDoctors />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/admin/patients"
-            element={
-              <ProtectedRoute allowedRoles={['admin']}>
-                <ManagePatients />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/admin/examination-requests"
-            element={
-              <ProtectedRoute allowedRoles={['admin']}>
-                <ExaminationRequestsAdmin />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/admin/scans"
-            element={
-              <ProtectedRoute allowedRoles={['admin']}>
-                <AdminLayout title="System Scans & Medical Records">
-                  <Scans />
-                </AdminLayout>
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/admin/reports"
-            element={
-              <ProtectedRoute allowedRoles={['admin']}>
-                <DoctorReports />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/admin/notifications"
-            element={
-              <ProtectedRoute allowedRoles={['admin']}>
-                <DoctorNotifications />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/admin/audit-logs"
-            element={
-              <ProtectedRoute allowedRoles={['admin']}>
-                <AuditLogs />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/admin/settings"
-            element={
-              <ProtectedRoute allowedRoles={['admin']}>
-                <AdminSettings />
-              </ProtectedRoute>
-            }
-          />
+          >
+            <Route index element={<Navigate to="dashboard" replace />} />
+            <Route path="dashboard" element={<AdminDashboard />} />
+            <Route path="doctors" element={<ManageDoctors />} />
+            <Route path="patients" element={<ManagePatients />} />
+            <Route path="examination-requests" element={<ExaminationRequestsAdmin />} />
+            <Route path="scans" element={<Scans />} />
+            <Route path="scans/:id" element={<ScanAnalysis />} />
+            <Route path="reports" element={<AdminReportsOverview />} />
+            <Route path="notifications" element={<AdminNotifications />} />
+            <Route path="audit-logs" element={<AuditLogs />} />
+            <Route path="settings" element={<AdminSettings />} />
+            <Route path="*" element={<NotFoundPage />} />
+          </Route>
 
-          {/* ══════════════════════════════════════════════════════
-              B. DOCTOR ROUTES (allowedRoles=['doctor'])
-             ══════════════════════════════════════════════════════ */}
+          {/* ── B. DOCTOR SHELL & NESTED ROUTES ── */}
           <Route
-            path="/doctor/dashboard"
+            path="/doctor"
             element={
               <ProtectedRoute allowedRoles={['doctor']}>
-                <DoctorDashboard />
+                <DoctorLayout />
               </ProtectedRoute>
             }
-          />
+          >
+            <Route index element={<Navigate to="dashboard" replace />} />
+            <Route path="dashboard" element={<DoctorDashboard />} />
+            <Route path="my-patients" element={<MyPatients />} />
+            <Route path="patient-requests" element={<PatientRequests />} />
+            <Route path="upload-xray" element={<DoctorUploadXray />} />
+            <Route path="scan-history" element={<Scans />} />
+            <Route path="medical-records" element={<MedicalRecords />} />
+            <Route path="reports" element={<DoctorReports />} />
+            <Route path="ai-assistant" element={<VQA />} />
+            <Route path="ai-status" element={<AIAnalysis />} />
+            <Route path="notifications" element={<DoctorNotifications />} />
+            <Route path="settings" element={<Settings />} />
+
+            {/* Contextual Patient Chart Sub-routes */}
+            <Route path="patients/:patientId" element={<PatientChart />}>
+              <Route index element={<Navigate to="overview" replace />} />
+              <Route path="overview" element={<PatientChartOverview />} />
+              <Route path="scans" element={<PatientChartScans />} />
+              <Route path="scans/new" element={<DoctorUploadXray />} />
+              <Route path="scans/:scanId" element={<DoctorNestedChartStudy />} />
+              <Route path="scans/:scanId/chat" element={<DoctorNestedChartVqa />} />
+              <Route path="records" element={<MedicalRecords />} />
+              <Route path="reports" element={<DoctorReports />} />
+              <Route path="reports/new" element={<DoctorReports />} />
+            </Route>
+
+            <Route path="*" element={<NotFoundPage />} />
+          </Route>
+
+          {/* ── C. PATIENT SHELL & NESTED ROUTES ── */}
           <Route
-            path="/doctor/my-patients"
+            path="/patient"
             element={
-              <ProtectedRoute allowedRoles={['doctor']}>
-                <MyPatients />
+              <ProtectedRoute allowedRoles={['patient']}>
+                <PatientLayout />
               </ProtectedRoute>
             }
-          />
+          >
+            <Route index element={<Navigate to="home" replace />} />
+            <Route path="home" element={<PatientHome />} />
+            <Route path="profile" element={<PatientProfile />} />
+            <Route path="find-doctors" element={<FindDoctors />} />
+            <Route path="my-requests" element={<MyExaminationRequests />} />
+            <Route path="upload-xray" element={<PatientUploadXray />} />
+            <Route path="my-results" element={<MyXrayResults />} />
+            <Route path="scans/:id" element={<ScanAnalysis />} />
+            <Route path="my-records" element={<MyMedicalRecords />} />
+            <Route path="ai-chat" element={<AIChatAssistant />} />
+            <Route path="chat-history" element={<ChatHistory />} />
+            <Route path="notifications" element={<PatientNotifications />} />
+            <Route path="*" element={<NotFoundPage />} />
+          </Route>
+
+          {/* ── D. LEGACY DEEP LINKS & ROLE-AWARE REDIRECTS ── */}
+          <Route path="/patients" element={<ProtectedRoute allowedRoles={['doctor', 'admin']}><LegacyPatientsRedirect /></ProtectedRoute>} />
+          <Route path="/patients/:id" element={<ProtectedRoute allowedRoles={['doctor', 'admin']}><LegacyPatientDetailRedirect /></ProtectedRoute>} />
+          <Route path="/scans" element={<ProtectedRoute allowedRoles={['doctor', 'admin', 'patient']}><LegacyScansRedirect /></ProtectedRoute>} />
+          <Route path="/scans/new" element={<ProtectedRoute allowedRoles={['doctor', 'patient']}><RoleBasedRedirect /></ProtectedRoute>} />
           <Route
-            path="/doctor/patient-requests"
+            path="/scans/:id"
             element={
-              <ProtectedRoute allowedRoles={['doctor']}>
-                <PatientRequests />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/doctor/upload-xray"
-            element={
-              <ProtectedRoute allowedRoles={['doctor']}>
-                <DoctorUploadXray />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/doctor/scan-history"
-            element={
-              <ProtectedRoute allowedRoles={['doctor']}>
-                <DoctorLayout title="Radiograph Worklist & History">
-                  <Scans />
+              <ProtectedRoute allowedRoles={['doctor', 'admin', 'patient']}>
+                <DoctorLayout>
+                  <LegacyScanDetailRedirect />
                 </DoctorLayout>
               </ProtectedRoute>
             }
           />
           <Route
-            path="/doctor/medical-records"
+            path="/reports/:id"
             element={
-              <ProtectedRoute allowedRoles={['doctor']}>
-                <MedicalRecords />
+              <ProtectedRoute allowedRoles={['doctor', 'admin', 'patient']}>
+                <LegacyReportDetailRedirect />
               </ProtectedRoute>
             }
           />
           <Route
-            path="/doctor/reports"
+            path="/vqa/:scanId"
             element={
               <ProtectedRoute allowedRoles={['doctor']}>
-                <DoctorReports />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/doctor/ai-assistant"
-            element={
-              <ProtectedRoute allowedRoles={['doctor']}>
-                <DoctorLayout title="AI Assistant / Visual Consultation">
+                <DoctorLayout>
                   <VQA />
                 </DoctorLayout>
               </ProtectedRoute>
             }
           />
-          <Route
-            path="/doctor/notifications"
-            element={
-              <ProtectedRoute allowedRoles={['doctor']}>
-                <DoctorNotifications />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/doctor/settings"
-            element={
-              <ProtectedRoute allowedRoles={['doctor']}>
-                <DoctorLayout title="Physician Settings">
-                  <Settings />
-                </DoctorLayout>
-              </ProtectedRoute>
-            }
-          />
 
-          {/* Deep inspection routes for doctor */}
-          <Route
-            path="/scans/:id"
-            element={
-              <ProtectedRoute allowedRoles={['doctor', 'admin']}>
-                <DoctorLayout title="Radiograph Inspection">
-                  <ScanAnalysis />
-                </DoctorLayout>
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/patients/:id"
-            element={
-              <ProtectedRoute allowedRoles={['doctor', 'admin']}>
-                <DoctorLayout title="Patient Chart">
-                  <PatientDetails />
-                </DoctorLayout>
-              </ProtectedRoute>
-            }
-          />
-
-          {/* ══════════════════════════════════════════════════════
-              C. PATIENT ROUTES (allowedRoles=['patient'])
-             ══════════════════════════════════════════════════════ */}
-          <Route
-            path="/patient/profile"
-            element={
-              <ProtectedRoute allowedRoles={['patient']}>
-                <PatientProfile />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/patient/find-doctors"
-            element={
-              <ProtectedRoute allowedRoles={['patient']}>
-                <FindDoctors />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/patient/my-requests"
-            element={
-              <ProtectedRoute allowedRoles={['patient']}>
-                <MyExaminationRequests />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/patient/upload-xray"
-            element={
-              <ProtectedRoute allowedRoles={['patient']}>
-                <PatientUploadXray />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/patient/my-results"
-            element={
-              <ProtectedRoute allowedRoles={['patient']}>
-                <MyXrayResults />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/patient/my-records"
-            element={
-              <ProtectedRoute allowedRoles={['patient']}>
-                <MyMedicalRecords />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/patient/ai-chat"
-            element={
-              <ProtectedRoute allowedRoles={['patient']}>
-                <AIChatAssistant />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/patient/chat-history"
-            element={
-              <ProtectedRoute allowedRoles={['patient']}>
-                <ChatHistory />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/patient/notifications"
-            element={
-              <ProtectedRoute allowedRoles={['patient']}>
-                <PatientNotifications />
-              </ProtectedRoute>
-            }
-          />
-
-          {/* Catch-all */}
-          <Route path="*" element={<RoleBasedRedirect />} />
+          {/* Explicit 404 for unknown routes */}
+          <Route path="*" element={<NotFoundPage />} />
         </Routes>
       </Router>
     </AuthProvider>

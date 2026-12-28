@@ -1,7 +1,10 @@
 import User from '../models/User.js';
 import Patient from '../models/Patient.js';
 import AuditLog from '../models/AuditLog.js';
+import AppSettings from '../models/AppSettings.js';
+import config from '../config/index.js';
 import { generateToken } from '../utils/token.js';
+import { ensureLinkedPatientProfile } from '../utils/patientIdentity.js';
 
 /**
  * Register a new user (patient or medical staff).
@@ -24,9 +27,17 @@ export async function register(req, res, next) {
       return next(error);
     }
 
-    // Support role if provided, otherwise default to patient
     const validRoles = ['patient', 'doctor', 'admin'];
     const userRole = validRoles.includes(role) ? role : 'patient';
+
+    if (userRole === 'patient') {
+      const settings = await AppSettings.findOne({ key: 'global' }).lean();
+      if (settings && settings.allowPatientSelfRegistration === false) {
+        const error = new Error('Patient self-registration is currently disabled by administrator settings.');
+        error.statusCode = 403;
+        return next(error);
+      }
+    }
 
     const userData = {
       name: name.trim(),
@@ -50,40 +61,13 @@ export async function register(req, res, next) {
 
     const user = await User.create(userData);
 
-    // If patient: auto-create a linked Patient profile record
+    // If patient: atomically create and canonically link Patient profile record
     if (userRole === 'patient') {
-      let patientId;
-      for (let attempt = 0; attempt < 5; attempt++) {
-        const candidate = `PAT-${Math.floor(100000 + Math.random() * 900000)}`;
-        const exists = await Patient.findOne({ patientId: candidate });
-        if (!exists) {
-          patientId = candidate;
-          break;
-        }
-      }
-      if (!patientId) patientId = `PAT-${Date.now().toString().slice(-6)}`;
-
-      const patientGender = ['Male', 'Female', 'Other'].includes(userData.gender)
-        ? userData.gender
-        : 'Other';
-
-      const patientProfile = await Patient.create({
-        patientId,
-        name: user.name,
-        age: userData.dateOfBirth
-          ? Math.max(0, Math.floor((Date.now() - new Date(userData.dateOfBirth)) / (365.25 * 24 * 60 * 60 * 1000)))
-          : 0,
-        gender: patientGender,
-        contact: {
-          email: user.email,
-          phone: userData.phone || '',
-        },
-        status: 'Outpatient',
-        smokingStatus: 'Never',
+      await ensureLinkedPatientProfile(user, {
+        gender: userData.gender,
+        phone: userData.phone,
+        address: userData.address,
       });
-
-      user.patientProfileId = patientProfile._id;
-      await user.save();
     }
 
     // Audit log
@@ -188,6 +172,24 @@ export async function getMe(req, res, next) {
 }
 
 /**
+ * Public clinical portal auth settings (self-registration & demo seed availability).
+ * GET /api/v1/auth/config
+ */
+export async function getAuthConfig(req, res, next) {
+  try {
+    const settings = await AppSettings.findOne({ key: 'global' }).lean();
+    res.json({
+      success: true,
+      facilityName: settings?.facilityName || 'Lung Co-Pilot Clinical Center',
+      allowPatientSelfRegistration: settings ? settings.allowPatientSelfRegistration : true,
+      demoModeEnabled: config.isDemoAuthEnabled,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
  * Get list of doctors (available for patient to browse).
  * GET /api/v1/auth/doctors
  */
@@ -236,23 +238,44 @@ export async function updateProfile(req, res, next) {
 
     await user.save();
 
-    // Sync name to patient profile if patient
-    if (user.role === 'patient' && user.patientProfileId && name) {
-      await Patient.findByIdAndUpdate(user.patientProfileId, { name: user.name });
+    // Sync demographic fields to linked patient profile if patient
+    if (user.role === 'patient' && user.patientProfileId) {
+      const profileUpdate = {};
+      if (name) profileUpdate.name = user.name;
+      if (phone !== undefined) profileUpdate['contact.phone'] = user.phone;
+      if (address !== undefined) profileUpdate['contact.address'] = user.address;
+      if (gender && ['Male', 'Female', 'Other'].includes(gender)) profileUpdate.gender = gender;
+      if (dateOfBirth !== undefined && user.dateOfBirth) {
+        profileUpdate.age = Math.max(
+          0,
+          Math.floor((Date.now() - new Date(user.dateOfBirth)) / (365.25 * 24 * 60 * 60 * 1000))
+        );
+      }
+      if (Object.keys(profileUpdate).length > 0) {
+        await Patient.findByIdAndUpdate(user.patientProfileId, { $set: profileUpdate });
+      }
     }
 
-    res.status(200).json({ success: true, user: user.toJSON() });
+    const updatedUser = await User.findById(user._id).populate('patientProfileId', 'patientId status scanCount');
+    res.status(200).json({ success: true, user: updatedUser.toJSON() });
   } catch (error) {
     next(error);
   }
 }
 
 /**
- * Seed initial system users (Doctor, Admin, Patient) for testing/demo.
+ * Seed initial system users (Doctor, Admin, Patient) for testing/demo (dev/test only).
  * POST /api/v1/auth/seed
  */
 export async function seedUsers(req, res, next) {
   try {
+    if (config.env === 'production') {
+      return res.status(403).json({
+        success: false,
+        message: 'Demo account seeding is disabled in production.',
+      });
+    }
+
     const defaultAccounts = [
       {
         name: 'Dr. Jane Smith, MD',
@@ -284,26 +307,19 @@ export async function seedUsers(req, res, next) {
     const results = [];
     for (const acc of defaultAccounts) {
       let user = await User.findOne({ email: acc.email });
+      let status = 'already_exists';
       if (!user) {
         user = await User.create(acc);
-        // Create patient profile for patient user
-        if (acc.role === 'patient') {
-          const count = await Patient.countDocuments();
-          const patientProfile = await Patient.create({
-            patientId: `PAT-${2000 + count + 1}`,
-            name: acc.name,
-            age: 35,
-            gender: acc.gender || 'Male',
-            contact: { email: acc.email, phone: acc.phone || '' },
-            status: 'Outpatient',
-            smokingStatus: 'Never',
-          });
-          await User.findByIdAndUpdate(user._id, { patientProfileId: patientProfile._id });
-        }
-        results.push({ email: user.email, role: user.role, status: 'created' });
-      } else {
-        results.push({ email: user.email, role: user.role, status: 'already_exists' });
+        status = 'created';
       }
+      if (user.role === 'patient') {
+        await ensureLinkedPatientProfile(user, {
+          age: 35,
+          gender: acc.gender || 'Male',
+          phone: acc.phone || '',
+        });
+      }
+      results.push({ email: user.email, role: user.role, status });
     }
 
     res.status(200).json({
@@ -317,40 +333,47 @@ export async function seedUsers(req, res, next) {
 }
 
 /**
- * Helper to ensure default demo users exist on DB startup.
+ * Helper to ensure default demo users exist when explicitly invoked (dev/test only).
  */
 export async function ensureDefaultUsers() {
   try {
-    const count = await User.countDocuments();
-    if (count === 0) {
-      console.log('No users found in database. Seeding default demo accounts...');
-      await User.create([
-        {
-          name: 'Dr. Jane Smith, MD',
-          email: 'doctor@hospital.com',
-          password: 'Doctor@123',
-          role: 'doctor',
-          department: 'Pulmonology',
-          licenseNumber: 'MD-84729',
-          specialization: 'Pulmonary Medicine',
-        },
-        {
-          name: 'System Administrator',
-          email: 'admin@hospital.com',
-          password: 'Admin@123',
-          role: 'admin',
-          department: 'Clinical Informatics',
-          licenseNumber: 'ADM-00001',
-        },
-        {
-          name: 'Demo Patient',
-          email: 'patient@hospital.com',
-          password: 'Patient@123',
-          role: 'patient',
-          gender: 'Male',
-        },
-      ]);
-      console.log('Default accounts created: doctor@hospital.com, admin@hospital.com, patient@hospital.com');
+    if (config.env === 'production') return;
+    const defaults = [
+      {
+        name: 'Dr. Jane Smith, MD',
+        email: 'doctor@hospital.com',
+        password: 'Doctor@123',
+        role: 'doctor',
+        department: 'Pulmonology',
+        licenseNumber: 'MD-84729',
+        specialization: 'Pulmonary Medicine',
+      },
+      {
+        name: 'System Administrator',
+        email: 'admin@hospital.com',
+        password: 'Admin@123',
+        role: 'admin',
+        department: 'Clinical Informatics',
+        licenseNumber: 'ADM-00001',
+      },
+      {
+        name: 'Demo Patient',
+        email: 'patient@hospital.com',
+        password: 'Patient@123',
+        role: 'patient',
+        phone: '+1 (555) 000-0001',
+        gender: 'Male',
+      },
+    ];
+
+    for (const acc of defaults) {
+      let user = await User.findOne({ email: acc.email });
+      if (!user) {
+        user = await User.create(acc);
+      }
+      if (user.role === 'patient') {
+        await ensureLinkedPatientProfile(user, { age: 35, gender: 'Male', phone: acc.phone || '' });
+      }
     }
   } catch (err) {
     console.error('Error during default user initialization:', err.message);

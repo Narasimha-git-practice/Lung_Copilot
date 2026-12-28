@@ -8,6 +8,10 @@ import {
   toggleDoctorStatus,
   listPatientUsers,
   listAuditLogs,
+  getAdminSettings,
+  updateAdminSettings,
+  getIdentityAudit,
+  repairIdentityLink,
 } from '../controllers/adminController.js';
 
 const router = Router();
@@ -27,6 +31,14 @@ router.get('/patients', listPatientUsers);
 
 // Audit logs
 router.get('/audit-logs', listAuditLogs);
+
+// Persisted system settings
+router.get('/settings', getAdminSettings);
+router.put('/settings', updateAdminSettings);
+
+// Patient identity link audit & explicit repair
+router.get('/identity-audit', getIdentityAudit);
+router.post('/identity-audit/repair', repairIdentityLink);
 
 export default router;
 

@@ -74,6 +74,25 @@ const ScanSchema = new mongoose.Schema(
       required: true,
     },
 
+    // Optional consultation link & visibility control
+    examinationRequestId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'ExaminationRequest',
+      default: null,
+      index: true,
+    },
+    sharedWithDoctor: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true,
+    },
+    visibility: {
+      type: String,
+      enum: ['private', 'shared_with_doctor'],
+      default: 'shared_with_doctor',
+    },
+
     // ML prediction results from external Colab/API (Stage 5)
     prediction: {
       conditions: [

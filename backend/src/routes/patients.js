@@ -20,11 +20,11 @@ router.get('/search', searchPatients);
 // Patient CRUD routes
 router.route('/')
   .get(listPatients)
-  .post(createPatient);
+  .post(authorize('doctor', 'admin'), createPatient);
 
 router.route('/:id')
   .get(getPatientById)
-  .put(updatePatient)
+  .put(authorize('doctor', 'admin'), updatePatient)
   .delete(authorize('doctor', 'admin'), deletePatient);
 
 export default router;

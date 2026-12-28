@@ -1,28 +1,53 @@
 /**
  * API Service Layer
  * =================
- * Axios instance configured with the backend base URL.
- * All API calls from the frontend go through this module.
+ * Configured Axios instance for all backend API calls.
  */
 
 import axios from 'axios'
 
 const BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api'
 
-/**
- * Configured Axios instance for all backend API calls.
- */
+// Track active Blob Object URLs so logout can revoke all medical media immediately
+const activeObjectUrls = new Set()
+
+export function registerObjectUrl(url) {
+  if (url) activeObjectUrls.add(url)
+  return url
+}
+
+export function revokeRegisteredObjectUrl(url) {
+  if (!url) return
+  try {
+    URL.revokeObjectURL(url)
+  } catch {
+    // ignore
+  }
+  activeObjectUrls.delete(url)
+}
+
+export function clearClientSessionCaches() {
+  for (const url of Array.from(activeObjectUrls)) {
+    revokeRegisteredObjectUrl(url)
+  }
+  try {
+    localStorage.removeItem('access_token')
+    localStorage.removeItem('user')
+    sessionStorage.clear()
+  } catch {
+    // ignore storage errors
+  }
+}
+
 const api = axios.create({
   baseURL: BASE_URL,
-  timeout: 10000,
+  timeout: 15000,
   headers: {
     'Content-Type': 'application/json',
   },
 })
 
-// -----------------------------------------------------------------------
-// Request interceptor — attach auth token when available
-// -----------------------------------------------------------------------
+// Attach Bearer token from session storage/localStorage (never in URLs)
 api.interceptors.request.use(
   (config) => {
     const token = localStorage.getItem('access_token')
@@ -34,16 +59,13 @@ api.interceptors.request.use(
   (error) => Promise.reject(error)
 )
 
-// -----------------------------------------------------------------------
-// Response interceptor — handle global errors
-// -----------------------------------------------------------------------
+// Global 401 handling (unless caller explicitly handles inline unauthorized state)
 api.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response?.status === 401) {
-      localStorage.removeItem('access_token')
-      localStorage.removeItem('user')
-      if (window.location.pathname !== '/login') {
+    if (error.response?.status === 401 && !error.config?.suppressAuthRedirect) {
+      clearClientSessionCaches()
+      if (window.location.pathname !== '/login' && window.location.pathname !== '/register') {
         window.location.href = '/login'
       }
     }
@@ -51,114 +73,157 @@ api.interceptors.response.use(
   }
 )
 
-// -----------------------------------------------------------------------
-// Health check
-// -----------------------------------------------------------------------
+/**
+ * Fetches protected binary media (X-ray or Grad-CAM image) using Axios blob responseType
+ * with AbortController support and structured failure classification.
+ */
+export async function fetchBinaryMedia(url, { signal } = {}) {
+  try {
+    const response = await api.get(url, {
+      responseType: 'blob',
+      signal,
+      timeout: 30000,
+      suppressAuthRedirect: true,
+    })
+
+    const blob = response.data
+    const contentType = (response.headers['content-type'] || blob?.type || '').toLowerCase()
+
+    if (contentType.includes('application/dicom')) {
+      return {
+        ok: false,
+        status: 'unsupported',
+        message: 'DICOM binary stored securely, but browser image preview requires a DICOM pixel renderer.',
+      }
+    }
+
+    if (!blob || blob.size === 0 || !contentType.startsWith('image/')) {
+      return {
+        ok: false,
+        status: 'corrupt',
+        message: 'Returned media payload is empty or not a supported browser image format.',
+      }
+    }
+
+    const objectUrl = registerObjectUrl(URL.createObjectURL(blob))
+    return { ok: true, status: 'ready', objectUrl, mimeType: contentType }
+  } catch (err) {
+    if (axios.isCancel(err) || err.code === 'ERR_CANCELED' || err.name === 'CanceledError' || err.name === 'AbortError') {
+      return { ok: false, status: 'aborted' }
+    }
+
+    const httpStatus = err.response?.status
+    if (httpStatus === 401) {
+      return { ok: false, status: 'unauthorized', message: 'Authentication required or session expired to view this study.' }
+    }
+    if (httpStatus === 403) {
+      return { ok: false, status: 'forbidden', message: 'You do not have permission to access this medical image.' }
+    }
+    if (httpStatus === 404) {
+      return { ok: false, status: 'missing', message: 'Radiograph image file could not be found.' }
+    }
+    if (httpStatus === 415 || httpStatus === 400) {
+      return { ok: false, status: 'unsupported', message: 'Unsupported or invalid study identifier/format.' }
+    }
+
+    return {
+      ok: false,
+      status: 'error',
+      message: 'Network or storage error while loading radiograph image.',
+    }
+  }
+}
+
 export async function checkHealth() {
   const response = await api.get('/health')
   return response.data
 }
 
-// -----------------------------------------------------------------------
-// Auth
-// -----------------------------------------------------------------------
 export const authApi = {
+  config: () => api.get('/v1/auth/config'),
   login: (credentials) => api.post('/v1/auth/login', credentials),
   register: (data) => api.post('/v1/auth/register', data),
+  seed: () => api.post('/v1/auth/seed'),
   me: () => api.get('/v1/auth/me'),
   updateProfile: (data) => api.put('/v1/auth/profile', data),
   listDoctors: (params = {}) => api.get('/v1/auth/doctors', { params }),
 }
 
-// -----------------------------------------------------------------------
-// Patients (clinical Patient records - doctor/admin use)
-// -----------------------------------------------------------------------
 export const patientsApi = {
-  list: (params = {}) => api.get('/v1/patients', { params }),
-  search: (query) => api.get('/v1/patients/search', { params: { q: query } }),
-  get: (id) => api.get(`/v1/patients/${id}`),
+  list: (params = {}, config = {}) => api.get('/v1/patients', { params, ...config }),
+  search: (query, config = {}) => api.get('/v1/patients/search', { params: { q: query }, ...config }),
+  get: (id, config = {}) => api.get(`/v1/patients/${encodeURIComponent(id)}`, config),
   create: (data) => api.post('/v1/patients', data),
-  update: (id, data) => api.put(`/v1/patients/${id}`, data),
-  delete: (id) => api.delete(`/v1/patients/${id}`),
+  update: (id, data) => api.put(`/v1/patients/${encodeURIComponent(id)}`, data),
+  delete: (id) => api.delete(`/v1/patients/${encodeURIComponent(id)}`),
 }
 
-// -----------------------------------------------------------------------
-// Scans
-// -----------------------------------------------------------------------
 export const scansApi = {
-  list: (params = {}) => api.get('/v1/scans', { params }),
-  get: (id) => api.get(`/v1/scans/${id}`),
+  list: (params = {}, config = {}) => api.get('/v1/scans', { params, ...config }),
+  get: (id, config = {}) => api.get(`/v1/scans/${encodeURIComponent(id)}`, config),
   upload: (formData, onUploadProgress) =>
     api.post('/v1/scans', formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
       onUploadProgress,
       timeout: 60000,
     }),
-  delete: (id) => api.delete(`/v1/scans/${id}`),
-  getImageUrl: (id) => `${BASE_URL}/v1/scans/${id}/image`,
-  getHeatmapUrl: (id) => `${BASE_URL}/v1/scans/${id}/heatmap`,
+  delete: (id) => api.delete(`/v1/scans/${encodeURIComponent(id)}`),
+  getImagePath: (id) => `/v1/scans/${encodeURIComponent(id)}/image`,
+  getHeatmapPath: (id) => `/v1/scans/${encodeURIComponent(id)}/heatmap`,
+  fetchImageBlob: (id, signal) => fetchBinaryMedia(`/v1/scans/${encodeURIComponent(id)}/image`, { signal }),
+  fetchHeatmapBlob: (id, signal) => fetchBinaryMedia(`/v1/scans/${encodeURIComponent(id)}/heatmap`, { signal }),
 }
 
-// -----------------------------------------------------------------------
-// Examination Requests
-// -----------------------------------------------------------------------
 export const examinationRequestsApi = {
   create: (data) => api.post('/v1/examination-requests', data),
-  list: (params = {}) => api.get('/v1/examination-requests', { params }),
-  get: (id) => api.get(`/v1/examination-requests/${id}`),
-  respond: (id, data) => api.patch(`/v1/examination-requests/${id}/respond`, data),
-  complete: (id) => api.patch(`/v1/examination-requests/${id}/complete`),
+  list: (params = {}, config = {}) => api.get('/v1/examination-requests', { params, ...config }),
+  get: (id, config = {}) => api.get(`/v1/examination-requests/${encodeURIComponent(id)}`, config),
+  respond: (id, data) => api.patch(`/v1/examination-requests/${encodeURIComponent(id)}/respond`, data),
+  attachScan: (id, scanId) => api.patch(`/v1/examination-requests/${encodeURIComponent(id)}/attach-scan`, { scanId }),
+  complete: (id) => api.patch(`/v1/examination-requests/${encodeURIComponent(id)}/complete`),
 }
 
-// -----------------------------------------------------------------------
-// Notifications
-// -----------------------------------------------------------------------
 export const notificationsApi = {
-  list: (params = {}) => api.get('/v1/notifications', { params }),
-  markRead: (id) => api.patch(`/v1/notifications/${id}/read`),
+  list: (params = {}, config = {}) => api.get('/v1/notifications', { params, ...config }),
+  markRead: (id) => api.patch(`/v1/notifications/${encodeURIComponent(id)}/read`),
   markAllRead: () => api.patch('/v1/notifications/read-all'),
-  delete: (id) => api.delete(`/v1/notifications/${id}`),
+  delete: (id) => api.delete(`/v1/notifications/${encodeURIComponent(id)}`),
 }
 
-// -----------------------------------------------------------------------
-// Reports
-// -----------------------------------------------------------------------
 export const reportsApi = {
   create: (data) => api.post('/v1/reports', data),
-  list: (params = {}) => api.get('/v1/reports', { params }),
-  get: (id) => api.get(`/v1/reports/${id}`),
-  update: (id, data) => api.put(`/v1/reports/${id}`, data),
-  finalize: (id, data = {}) => api.patch(`/v1/reports/${id}/finalize`, data),
+  list: (params = {}, config = {}) => api.get('/v1/reports', { params, ...config }),
+  get: (id, config = {}) => api.get(`/v1/reports/${encodeURIComponent(id)}`, config),
+  update: (id, data) => api.put(`/v1/reports/${encodeURIComponent(id)}`, data),
+  finalize: (id, data = {}) => api.patch(`/v1/reports/${encodeURIComponent(id)}/finalize`, data),
+  release: (id) => api.patch(`/v1/reports/${encodeURIComponent(id)}/release`),
 }
 
-// -----------------------------------------------------------------------
-// Admin
-// -----------------------------------------------------------------------
 export const adminApi = {
   dashboard: () => api.get('/v1/admin/dashboard'),
   listDoctors: (params = {}) => api.get('/v1/admin/doctors', { params }),
   createDoctor: (data) => api.post('/v1/admin/doctors', data),
-  updateDoctor: (id, data) => api.put(`/v1/admin/doctors/${id}`, data),
-  toggleDoctorStatus: (id) => api.patch(`/v1/admin/doctors/${id}/toggle-status`),
+  updateDoctor: (id, data) => api.put(`/v1/admin/doctors/${encodeURIComponent(id)}`, data),
+  toggleDoctorStatus: (id) => api.patch(`/v1/admin/doctors/${encodeURIComponent(id)}/toggle-status`),
   listPatients: (params = {}) => api.get('/v1/admin/patients', { params }),
   auditLogs: (params = {}) => api.get('/v1/admin/audit-logs', { params }),
+  getSettings: () => api.get('/v1/admin/settings'),
+  updateSettings: (data) => api.put('/v1/admin/settings', data),
+  identityAudit: () => api.get('/v1/admin/identity-audit'),
+  repairIdentityLink: (data) => api.post('/v1/admin/identity-audit/repair', data),
 }
 
-// -----------------------------------------------------------------------
-// Predictions (ML placeholder — returns not_configured)
-// -----------------------------------------------------------------------
 export const predictionsApi = {
-  run: (scanId) => api.post(`/v1/predictions/${scanId}`),
-  get: (scanId) => api.get(`/v1/predictions/${scanId}`),
-  getGradcam: (scanId) => api.get(`/v1/predictions/${scanId}/gradcam`),
+  status: () => api.get('/v1/predictions/status'),
+  run: (scanId) => api.post(`/v1/predictions/${encodeURIComponent(scanId)}`),
+  get: (scanId, config = {}) => api.get(`/v1/predictions/${encodeURIComponent(scanId)}`, config),
+  getGradcam: (scanId) => api.get(`/v1/predictions/${encodeURIComponent(scanId)}/gradcam`),
 }
 
-// -----------------------------------------------------------------------
-// VQA (ML placeholder — returns not_configured)
-// -----------------------------------------------------------------------
 export const vqaApi = {
-  ask: (scanId, question) => api.post(`/v1/vqa/${scanId}`, { question }),
-  getHistory: (scanId) => api.get(`/v1/vqa/${scanId}`),
+  status: () => api.get('/v1/vqa/status'),
+  ask: (scanId, question) => api.post(`/v1/vqa/${encodeURIComponent(scanId)}`, { question }),
+  getHistory: (scanId) => api.get(`/v1/vqa/${encodeURIComponent(scanId)}`),
 }
 
 export default api

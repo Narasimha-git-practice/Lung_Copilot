@@ -6,6 +6,7 @@ import {
   seedUsers,
   listAvailableDoctors,
   updateProfile,
+  getAuthConfig,
 } from '../controllers/authController.js';
 import { authenticate, authorize } from '../middleware/auth.js';
 import { validateRegister, validateLogin } from '../middleware/validate.js';
@@ -13,6 +14,7 @@ import { validateRegister, validateLogin } from '../middleware/validate.js';
 const router = Router();
 
 // Public routes
+router.get('/config', getAuthConfig);
 router.post('/register', validateRegister, register);
 router.post('/login', validateLogin, login);
 router.post('/seed', seedUsers);

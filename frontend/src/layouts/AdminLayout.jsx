@@ -1,17 +1,14 @@
+import RoleShell from '../components/common/RoleShell'
 import AdminSidebar from '../components/common/AdminSidebar'
-import Navbar from '../components/common/Navbar'
 
-export default function AdminLayout({ children, title, backTo, actions }) {
+export default function AdminLayout({ children, title }) {
   return (
-    <div className="flex h-screen bg-[#FAFAF5] text-[#29382E] overflow-hidden">
-      <AdminSidebar />
-      <main className="flex-1 overflow-y-auto flex flex-col">
-        {title && <Navbar title={title} backTo={backTo} actions={actions} />}
-        <div className="flex-1 overflow-y-auto">
-          {children}
-        </div>
-      </main>
-    </div>
+    <RoleShell
+      defaultTitle={title || 'Admin Console'}
+      notificationsPath="/admin/notifications"
+      sidebarContent={({ onNavigate }) => <AdminSidebar onNavigate={onNavigate} />}
+    >
+      {children}
+    </RoleShell>
   )
 }
-

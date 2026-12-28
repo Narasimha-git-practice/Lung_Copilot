@@ -7,7 +7,7 @@ import { ensureDefaultPatients } from './controllers/patientController.js';
 async function startServer() {
   // Connect to MongoDB
   const conn = await connectDB();
-  if (conn) {
+  if (conn && config.isDemoAuthEnabled) {
     await ensureDefaultUsers();
     await ensureDefaultPatients();
   }

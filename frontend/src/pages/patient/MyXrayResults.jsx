@@ -1,222 +1,241 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useCallback } from 'react'
+import { Link } from 'react-router-dom'
 import {
-  FileImage, Eye, FileText, CheckCircle, Clock,
-  RefreshCw, AlertCircle, Download,
+  FileImage, Eye, FileText, RefreshCw, AlertCircle, Upload,
 } from 'lucide-react'
-import PatientLayout from '../../layouts/PatientLayout'
 import { scansApi, reportsApi } from '../../services/api'
-import { useAuth } from '../../context/AuthContext'
+import { usePageHeader } from '../../components/common/PageHeaderContext'
+import AuthenticatedScanThumb from '../../components/common/AuthenticatedScanThumb'
+import AccessibleModal from '../../components/common/AccessibleModal'
 
 export default function MyXrayResults() {
-  const { user } = useAuth()
+  usePageHeader(
+    'My X-rays & Reports',
+    null,
+    <Link to="/patient/upload-xray" className="btn-primary min-h-[40px] text-xs px-3.5">
+      <Upload className="w-3.5 h-3.5" />
+      <span>Upload X-ray</span>
+    </Link>
+  )
+
   const [scans, setScans] = useState([])
   const [reports, setReports] = useState([])
   const [loading, setLoading] = useState(true)
-  const [selectedScan, setSelectedScan] = useState(null)
+  const [error, setError] = useState('')
   const [selectedReport, setSelectedReport] = useState(null)
 
-  const fetchResults = async () => {
+  const fetchResults = useCallback(async (signal) => {
+    setLoading(true)
+    setError('')
     try {
-      setLoading(true)
       const [scansRes, reportsRes] = await Promise.all([
-        scansApi.list({ limit: 20 }),
-        reportsApi.list({ limit: 20 }),
+        scansApi.list({ limit: 50 }, { signal }),
+        reportsApi.list({ limit: 50 }, { signal }),
       ])
-
+      if (signal?.aborted) return
       setScans(scansRes.data?.scans || [])
       setReports(reportsRes.data?.reports || [])
     } catch (err) {
-      console.warn('Error fetching patient results:', err.message)
-      setScans([
-        {
-          _id: 'scan-1',
-          originalFilename: 'chest_xray_pa.png',
-          status: 'complete',
-          createdAt: new Date().toISOString(),
-          clinicalNotes: 'PA view upright radiograph.',
-        },
-      ])
+      if (err.name === 'CanceledError' || err.code === 'ERR_CANCELED') return
+      setScans([])
+      setReports([])
+      setError(err.response?.data?.message || 'Unable to load your X-rays and diagnostic reports.')
     } finally {
-      setLoading(false)
+      if (!signal?.aborted) setLoading(false)
     }
-  }
-
-  useEffect(() => {
-    fetchResults()
   }, [])
 
+  useEffect(() => {
+    const controller = new AbortController()
+    fetchResults(controller.signal)
+    return () => controller.abort()
+  }, [fetchResults])
+
+  const getScanStatusText = (scan) => {
+    if (scan.reviewStatus === 'reviewed') {
+      return { label: 'Doctor Report Released', cls: 'badge-green' }
+    }
+    if (scan.visibility === 'shared_with_doctor') {
+      return {
+        label: scan.sharedWithDoctor?.name
+          ? `Shared with ${scan.sharedWithDoctor.name}`
+          : 'Shared for Review',
+        cls: 'badge-amber',
+      }
+    }
+    return { label: 'Private (Not Shared)', cls: 'badge-gray' }
+  }
+
   return (
-    <PatientLayout title="My X-Ray Results & Diagnostic Findings">
-      <div className="p-6 space-y-6 max-w-4xl">
-
-        {/* Informative Header */}
-        <div className="p-5 rounded-2xl bg-white border border-warm-300 shadow-card">
-          <h2 className="text-base font-bold text-forest">Verified Imaging Results</h2>
-          <p className="text-xs text-text-secondary mt-1">
-            View your chest radiographs and formal diagnostic reports finalized by your attending physician.
-          </p>
-        </div>
-
-        {/* Section 1: Finalized Reports from Doctors */}
-        <div className="space-y-3">
-          <h3 className="font-bold text-forest text-sm flex items-center gap-2">
-            <FileText className="w-4 h-4 text-sage-600" />
-            <span>Doctor Diagnostic Reports ({reports.length})</span>
-          </h3>
-
-          {loading ? (
-            <div className="card p-6 text-center text-text-muted text-xs bg-white border border-warm-300">
-              Checking for available diagnostic reports...
-            </div>
-          ) : reports.length === 0 ? (
-            <div className="card p-6 text-center text-text-muted text-xs bg-white border border-warm-300">
-              No finalized reports available yet. Once your physician completes your examination, the formal report will appear here.
-            </div>
-          ) : (
-            reports.map((rep) => (
-              <div
-                key={rep._id}
-                className="card p-5 bg-white border border-warm-300 shadow-card space-y-3"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h4 className="font-bold text-forest text-sm">
-                      Diagnostic Report by {rep.doctor?.name || 'Attending Physician'}
-                    </h4>
-                    <p className="text-xs text-text-secondary">
-                      {rep.doctor?.department || 'Pulmonology'} · Finalized {new Date(rep.finalizedAt || rep.createdAt).toLocaleDateString()}
-                    </p>
-                  </div>
-                  <span className="badge badge-green text-[10px]">VERIFIED & FINALIZED</span>
-                </div>
-
-                <div className="space-y-2 text-xs">
-                  <div className="p-3 bg-sage-50 rounded-xl border border-sage-200">
-                    <span className="font-bold text-forest block mb-1">Physician Clinical Impression:</span>
-                    <p className="text-forest leading-relaxed">{rep.impression || 'Findings nominal.'}</p>
-                  </div>
-
-                  {rep.recommendations && (
-                    <div className="p-3 bg-warm-50 rounded-xl border border-warm-200">
-                      <span className="font-bold text-forest block mb-1">Recommended Follow-up & Care Plan:</span>
-                      <p className="text-text-secondary leading-relaxed">{rep.recommendations}</p>
-                    </div>
-                  )}
-                </div>
-
-                <div className="flex justify-end pt-2 border-t border-warm-200">
-                  <button
-                    onClick={() => setSelectedReport(rep)}
-                    className="btn-sm btn-outline text-xs py-1 px-3"
-                  >
-                    <Eye className="w-3.5 h-3.5" />
-                    <span>View Full Clinical Report</span>
-                  </button>
-                </div>
-              </div>
-            ))
-          )}
-        </div>
-
-        {/* Section 2: Uploaded Scans */}
-        <div className="space-y-3 pt-4">
-          <h3 className="font-bold text-forest text-sm flex items-center gap-2">
-            <FileImage className="w-4 h-4 text-sage-600" />
-            <span>My Chest Radiographs ({scans.length})</span>
-          </h3>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            {scans.map((scan) => (
-              <div
-                key={scan._id}
-                className="card p-4 bg-white border border-warm-300 shadow-card space-y-3"
-              >
-                <div className="h-44 rounded-xl bg-black/90 flex items-center justify-center overflow-hidden border border-warm-300">
-                  <img
-                    src={scansApi.getImageUrl(scan._id)}
-                    alt={scan.originalFilename}
-                    className="h-full object-contain"
-                    onError={(e) => {
-                      e.target.onerror = null
-                      e.target.src = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100" fill="%23222"/><text x="50" y="55" fill="%23aaa" font-size="12" text-anchor="middle">Radiograph</text></svg>'
-                    }}
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between">
-                    <p className="font-semibold text-forest text-xs truncate max-w-[200px]">
-                      {scan.originalFilename}
-                    </p>
-                    <span className="badge badge-green text-[10px]">{scan.status}</span>
-                  </div>
-                  <p className="text-[11px] text-text-muted">
-                    Uploaded: {new Date(scan.createdAt).toLocaleDateString()}
-                  </p>
-                  {scan.clinicalNotes && (
-                    <p className="text-xs text-text-secondary line-clamp-2 pt-1">
-                      {scan.clinicalNotes}
-                    </p>
-                  )}
-                </div>
-              </div>
-            ))}
+    <div className="p-4 sm:p-6 space-y-6 max-w-5xl animate-fade-in">
+      {error && (
+        <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-sm flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 flex-shrink-0" />
+            <span>{error}</span>
           </div>
-        </div>
-
-      </div>
-
-      {/* Report Modal */}
-      {selectedReport && (
-        <div className="fixed inset-0 bg-black/40 flex items-center justify-center p-4 z-50 animate-fade-in">
-          <div className="bg-white rounded-2xl max-w-xl w-full p-6 shadow-xl border border-warm-300 space-y-4 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between pb-3 border-b border-warm-200">
-              <h3 className="font-bold text-forest text-base">Formal Clinical Diagnostic Report</h3>
-              <button onClick={() => setSelectedReport(null)} className="text-text-muted hover:text-forest text-sm font-semibold">
-                Close
-              </button>
-            </div>
-
-            <div className="p-3 bg-warm-50 rounded-xl space-y-1 text-xs border border-warm-200">
-              <p><span className="text-text-muted">Attending Doctor:</span> <strong className="text-forest">{selectedReport.doctor?.name}</strong></p>
-              <p><span className="text-text-muted">Department:</span> {selectedReport.doctor?.department || 'Pulmonology'}</p>
-              <p><span className="text-text-muted">Finalized Date:</span> {new Date(selectedReport.finalizedAt || selectedReport.createdAt).toLocaleString()}</p>
-            </div>
-
-            <div className="space-y-3 text-xs">
-              <div>
-                <h4 className="font-bold text-forest mb-1">Clinical Findings:</h4>
-                <p className="p-3 bg-warm-50 rounded-xl text-text-secondary border border-warm-200 leading-relaxed">
-                  {selectedReport.clinicalFindings || 'No findings reported.'}
-                </p>
-              </div>
-
-              <div>
-                <h4 className="font-bold text-forest mb-1">Diagnostic Impression:</h4>
-                <p className="p-3 bg-sage-50 rounded-xl text-forest border border-sage-200 font-medium leading-relaxed">
-                  {selectedReport.impression || 'Nominal.'}
-                </p>
-              </div>
-
-              {selectedReport.recommendations && (
-                <div>
-                  <h4 className="font-bold text-forest mb-1">Next Steps & Recommendations:</h4>
-                  <p className="p-3 bg-warm-50 rounded-xl text-text-secondary border border-warm-200 leading-relaxed">
-                    {selectedReport.recommendations}
-                  </p>
-                </div>
-              )}
-            </div>
-
-            <div className="pt-3 border-t border-warm-200 flex justify-end">
-              <button onClick={() => setSelectedReport(null)} className="btn-primary text-xs">
-                Done
-              </button>
-            </div>
-          </div>
+          <button type="button" onClick={() => fetchResults()} className="btn-secondary min-h-[38px] text-xs">
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Retry</span>
+          </button>
         </div>
       )}
-    </PatientLayout>
+
+      {/* Signed & Released Physician Reports */}
+      <div className="space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="font-bold text-forest text-base flex items-center gap-2">
+            <FileText className="w-4 h-4 text-sage-600" />
+            <span>Signed Physician Reports ({reports.length})</span>
+          </h2>
+          <button type="button" onClick={() => fetchResults()} className="btn-secondary btn-sm min-h-[38px]">
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
+        </div>
+
+        {loading ? (
+          <div className="card p-6 text-center text-text-muted text-sm bg-white border border-warm-300">
+            Loading reports...
+          </div>
+        ) : reports.length === 0 ? (
+          <div className="card p-6 text-center text-text-secondary text-sm bg-white border border-warm-300">
+            No physician-released reports yet. Reports appear here only after your doctor signs and shares them with you.
+          </div>
+        ) : (
+          reports.map((rep) => (
+            <div key={rep._id} className="card p-5 bg-white border border-warm-300 shadow-card space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-bold text-forest text-sm">
+                    Report by {rep.doctor?.name || 'Attending Physician'}
+                  </h3>
+                  <p className="text-xs text-text-secondary">
+                    {rep.doctor?.department || 'Pulmonology'} · Released{' '}
+                    {new Date(rep.finalizedAt || rep.createdAt).toLocaleDateString()}
+                  </p>
+                </div>
+                <span className="badge badge-green text-xs">Signed Doctor Report</span>
+              </div>
+
+              <div className="p-3 bg-sage-50 rounded-xl border border-sage-200 text-sm">
+                <span className="font-bold text-forest block text-xs mb-1">Impression:</span>
+                <p className="text-forest leading-relaxed">{rep.impression || 'See full report details.'}</p>
+              </div>
+
+              <div className="flex justify-end pt-2 border-t border-warm-200">
+                <button
+                  type="button"
+                  onClick={() => setSelectedReport(rep)}
+                  className="btn-outline min-h-[40px] btn-sm text-xs px-3.5"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>View Full Report</span>
+                </button>
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+
+      {/* Patient's Uploaded Chest X-rays */}
+      <div className="space-y-3 pt-2">
+        <h2 className="font-bold text-forest text-base flex items-center gap-2">
+          <FileImage className="w-4 h-4 text-sage-600" />
+          <span>My Chest X-rays ({scans.length})</span>
+        </h2>
+
+        {loading ? (
+          <div className="card p-6 text-center text-text-muted text-sm bg-white border border-warm-300">
+            Loading X-rays...
+          </div>
+        ) : scans.length === 0 ? (
+          <div className="card p-10 text-center space-y-3 bg-white border border-warm-300">
+            <p className="text-sm text-text-secondary">You have not uploaded any chest X-rays yet.</p>
+            <Link to="/patient/upload-xray" className="btn-primary min-h-[44px] inline-flex text-sm">
+              <Upload className="w-4 h-4" />
+              <span>Upload X-ray</span>
+            </Link>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {scans.map((scan) => {
+              const statusMeta = getScanStatusText(scan)
+              return (
+                <div key={scan._id} className="card p-4 bg-white border border-warm-300 shadow-card space-y-3">
+                  <AuthenticatedScanThumb scan={scan} />
+                  <div className="space-y-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="font-mono text-xs font-semibold text-forest break-all">
+                        {scan.originalFilename}
+                      </p>
+                      <span className={`badge ${statusMeta.cls} text-xs flex-shrink-0`}>{statusMeta.label}</span>
+                    </div>
+                    <p className="text-xs text-text-secondary">
+                      Uploaded {new Date(scan.createdAt).toLocaleDateString()} · Preliminary AI:{' '}
+                      {scan.prediction?.processedAt ? 'Available' : 'Not Configured'}
+                    </p>
+                    <div className="pt-2">
+                      <Link
+                        to={`/patient/scans/${scan._id}`}
+                        className="btn-secondary min-h-[40px] w-full justify-center text-xs"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>Open Study Details</span>
+                      </Link>
+                    </div>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Report Detail Modal */}
+      <AccessibleModal
+        isOpen={Boolean(selectedReport)}
+        onClose={() => setSelectedReport(null)}
+        title="Signed Physician Diagnostic Report"
+        subtitle={
+          selectedReport
+            ? `${selectedReport.doctor?.name || 'Attending Physician'} · ${new Date(
+                selectedReport.finalizedAt || selectedReport.createdAt
+              ).toLocaleString()}`
+            : ''
+        }
+        maxWidth="max-w-xl"
+        footer={
+          <button type="button" onClick={() => setSelectedReport(null)} className="btn-primary min-h-[44px] text-sm">
+            Close
+          </button>
+        }
+      >
+        {selectedReport && (
+          <div className="space-y-4 text-sm">
+            <div>
+              <h4 className="text-xs font-bold text-forest mb-1">Clinical Findings</h4>
+              <p className="p-3 bg-warm-50 rounded-xl border border-warm-200 text-text-secondary whitespace-pre-line">
+                {selectedReport.clinicalFindings || 'No findings reported.'}
+              </p>
+            </div>
+            <div>
+              <h4 className="text-xs font-bold text-forest mb-1">Diagnostic Impression</h4>
+              <p className="p-3 bg-sage-50 rounded-xl border border-sage-200 text-forest font-medium whitespace-pre-line">
+                {selectedReport.impression || '—'}
+              </p>
+            </div>
+            {selectedReport.recommendations && (
+              <div>
+                <h4 className="text-xs font-bold text-forest mb-1">Recommendations</h4>
+                <p className="p-3 bg-warm-50 rounded-xl border border-warm-200 text-text-secondary whitespace-pre-line">
+                  {selectedReport.recommendations}
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+      </AccessibleModal>
+    </div>
   )
 }
-

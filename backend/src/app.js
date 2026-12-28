@@ -10,6 +10,7 @@ import examinationRequestRouter from './routes/examinationRequests.js';
 import notificationRouter from './routes/notifications.js';
 import adminRouter from './routes/admin.js';
 import reportRouter from './routes/reports.js';
+import { predictionsRouter, vqaRouter } from './routes/ai.js';
 import { notFound } from './middleware/notFound.js';
 import { errorHandler } from './middleware/errorHandler.js';
 
@@ -79,20 +80,9 @@ app.use('/api/v1/admin', adminRouter);
 // Reports
 app.use('/api/v1/reports', reportRouter);
 
-// AI/ML placeholders — honest not_configured responses
-app.all(['/api/v1/predictions', '/api/v1/predictions/*'], (req, res) => {
-  res.status(200).json({
-    status: 'not_configured',
-    message: 'ML prediction provider not configured. Connect a Python service to enable this.',
-  });
-});
-
-app.all(['/api/v1/vqa', '/api/v1/vqa/*'], (req, res) => {
-  res.status(200).json({
-    status: 'not_configured',
-    message: 'Medical VQA provider not configured. Connect a Python service to enable this.',
-  });
-});
+// AI/ML modular endpoints (enforces auth + RBAC, honest not_configured until Python service connected)
+app.use('/api/v1/predictions', predictionsRouter);
+app.use('/api/v1/vqa', vqaRouter);
 
 // 404 handler
 app.use(notFound);

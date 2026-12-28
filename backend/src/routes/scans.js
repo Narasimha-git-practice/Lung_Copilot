@@ -25,7 +25,8 @@ const upload = multer({
   limits: { fileSize: 20 * 1024 * 1024 }, // 20 MB
   fileFilter: (_req, file, cb) => {
     const allowed = ['image/jpeg', 'image/png', 'image/webp', 'application/dicom'];
-    if (allowed.includes(file.mimetype)) {
+    const isDicomExt = file.originalname?.toLowerCase().endsWith('.dcm') && file.mimetype === 'application/octet-stream';
+    if (allowed.includes(file.mimetype) || isDicomExt) {
       cb(null, true);
     } else {
       cb(new Error('Invalid file type. Allowed: JPEG, PNG, WebP, DICOM.'));

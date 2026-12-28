@@ -43,14 +43,27 @@ test.before(async () => {
   doctorToken = loginRes.body.token;
   assert.ok(doctorToken, 'Token should be present in login response');
 
-  // Fetch a patient to attach scans to
+  // Fetch a patient assigned/authorized to this doctor, or create one if DB was previously populated by another test suite
   const patientRes = await request(app)
     .get('/api/v1/patients')
     .set('Authorization', `Bearer ${doctorToken}`);
 
   assert.equal(patientRes.status, 200);
-  assert.ok(patientRes.body.patients.length > 0, 'At least one seeded patient expected');
-  testPatientId = patientRes.body.patients[0]._id;
+  if (patientRes.body.patients.length > 0) {
+    testPatientId = patientRes.body.patients[0]._id;
+  } else {
+    const createPatRes = await request(app)
+      .post('/api/v1/patients')
+      .set('Authorization', `Bearer ${doctorToken}`)
+      .send({
+        patientId: `TEST-SCAN-PAT-${Date.now().toString().slice(-4)}`,
+        name: 'Scan Suite Test Patient',
+        age: 45,
+        gender: 'Female',
+      });
+    assert.equal(createPatRes.status, 201);
+    testPatientId = createPatRes.body.patient._id;
+  }
 });
 
 // ─── Teardown ─────────────────────────────────────────────────────────────────

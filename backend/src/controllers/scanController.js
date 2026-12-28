@@ -1,26 +1,43 @@
 /**
- * Scan Controller — Stage 4
- * =========================
+ * Scan Controller
+ * ===============
  * Handles X-ray upload to MongoDB GridFS, scan listing,
- * image streaming, and scan deletion.
+ * image streaming, and scan deletion with strict RBAC and signature validation.
  *
  * GridFS bucket: "xrays"
  */
 
 import Scan from '../models/Scan.js';
 import Patient from '../models/Patient.js';
+import Report from '../models/Report.js';
+import ExaminationRequest from '../models/ExaminationRequest.js';
+import Notification from '../models/Notification.js';
+import AuditLog from '../models/AuditLog.js';
 import { getGridFSBucket } from '../config/db.js';
+import { validateScanBuffer } from '../utils/fileValidation.js';
+import { ensureLinkedPatientProfile } from '../utils/patientIdentity.js';
+import {
+  canUserAccessPatient,
+  canUserAccessScan,
+  getAuthorizedPatientIdsForDoctor,
+  isValidObjectId,
+} from '../utils/accessControl.js';
 
 // ─── CREATE: Upload scan image → GridFS → Scan record ─────────────────────────
 
 /**
  * POST /api/v1/scans
  * Accepts multipart/form-data with "image" file field.
- * Streams the image directly to GridFS, then creates a Scan record.
  */
 export async function uploadScan(req, res, next) {
   try {
-    const { patientId, clinicalNotes } = req.body;
+    if (!['doctor', 'patient'].includes(req.user.role)) {
+      return res.status(403).json({
+        error: { code: 'FORBIDDEN', message: 'Only patients or attending physicians can upload radiographs.' },
+      });
+    }
+
+    const { patientId: rawPatientId, clinicalNotes, requestId } = req.body;
 
     if (!req.file) {
       return res.status(400).json({
@@ -28,18 +45,121 @@ export async function uploadScan(req, res, next) {
       });
     }
 
-    if (!patientId) {
+    // Server-side file signature verification
+    const sigCheck = validateScanBuffer(req.file.buffer, req.file.mimetype);
+    if (!sigCheck.valid) {
       return res.status(400).json({
-        error: { code: 'VALIDATION_ERROR', message: 'patientId is required.' },
+        error: { code: 'INVALID_IMAGE_FILE', message: sigCheck.reason },
       });
     }
 
-    // Validate patient exists
-    const patient = await Patient.findById(patientId);
-    if (!patient) {
-      return res.status(404).json({
-        error: { code: 'PATIENT_NOT_FOUND', message: 'Patient not found.' },
-      });
+    let targetPatient = null;
+    let linkedRequest = null;
+    let visibility = 'shared_with_doctor';
+    let sharedWithDoctor = null;
+
+    if (req.user.role === 'patient') {
+      // Derive canonical Patient._id strictly from authenticated session
+      let profileId = req.user.patientProfileId?._id || req.user.patientProfileId;
+      if (!profileId) {
+        const linked = await ensureLinkedPatientProfile(req.user);
+        profileId = linked?._id;
+      }
+      if (!profileId) {
+        return res.status(400).json({
+          error: { code: 'PROFILE_NOT_LINKED', message: 'Patient profile could not be resolved.' },
+        });
+      }
+      if (rawPatientId && rawPatientId.toString() !== profileId.toString()) {
+        return res.status(403).json({
+          error: { code: 'FORBIDDEN', message: 'You can only upload radiographs for your own chart.' },
+        });
+      }
+      targetPatient = await Patient.findById(profileId);
+      if (!targetPatient) {
+        return res.status(404).json({
+          error: { code: 'PATIENT_NOT_FOUND', message: 'Linked patient record not found.' },
+        });
+      }
+
+      if (requestId) {
+        if (!isValidObjectId(requestId)) {
+          return res.status(400).json({
+            error: { code: 'INVALID_REQUEST_ID', message: 'Invalid consultation requestId.' },
+          });
+        }
+        linkedRequest = await ExaminationRequest.findById(requestId);
+        if (!linkedRequest) {
+          return res.status(404).json({
+            error: { code: 'REQUEST_NOT_FOUND', message: 'Examination request not found.' },
+          });
+        }
+        if (linkedRequest.patient.toString() !== req.user._id.toString()) {
+          return res.status(403).json({
+            error: { code: 'FORBIDDEN', message: 'You do not own this examination request.' },
+          });
+        }
+        if (linkedRequest.status !== 'ACCEPTED') {
+          return res.status(409).json({
+            error: {
+              code: 'REQUEST_NOT_ACCEPTED',
+              message: `Uploads for a consultation require an ACCEPTED request (current: ${linkedRequest.status}).`,
+            },
+          });
+        }
+        visibility = 'shared_with_doctor';
+        sharedWithDoctor = linkedRequest.doctor;
+      } else {
+        // Standalone private patient upload
+        visibility = 'private';
+        sharedWithDoctor = null;
+      }
+    } else {
+      // Doctor upload
+      if (!rawPatientId) {
+        return res.status(400).json({
+          error: { code: 'VALIDATION_ERROR', message: 'patientId is required.' },
+        });
+      }
+      if (!isValidObjectId(rawPatientId)) {
+        return res.status(400).json({
+          error: { code: 'INVALID_PATIENT_ID', message: 'Invalid patientId format.' },
+        });
+      }
+      targetPatient = await Patient.findById(rawPatientId);
+      if (!targetPatient) {
+        return res.status(404).json({
+          error: { code: 'PATIENT_NOT_FOUND', message: 'Patient not found.' },
+        });
+      }
+      const allowed = await canUserAccessPatient(req.user, targetPatient);
+      if (!allowed) {
+        return res.status(403).json({
+          error: { code: 'FORBIDDEN', message: 'You are not authorized to upload radiographs for this patient.' },
+        });
+      }
+
+      if (requestId) {
+        if (!isValidObjectId(requestId)) {
+          return res.status(400).json({
+            error: { code: 'INVALID_REQUEST_ID', message: 'Invalid requestId.' },
+          });
+        }
+        linkedRequest = await ExaminationRequest.findById(requestId);
+        if (!linkedRequest || linkedRequest.doctor.toString() !== req.user._id.toString()) {
+          return res.status(403).json({
+            error: { code: 'FORBIDDEN', message: 'Invalid or unauthorized consultation requestId.' },
+          });
+        }
+        if (linkedRequest.patientProfile && linkedRequest.patientProfile.toString() !== targetPatient._id.toString()) {
+          return res.status(400).json({
+            error: { code: 'PATIENT_REQUEST_MISMATCH', message: 'Examination request does not match selected patient.' },
+          });
+        }
+      }
+
+      visibility = 'shared_with_doctor';
+      sharedWithDoctor = req.user._id;
     }
 
     const bucket = getGridFSBucket();
@@ -49,12 +169,14 @@ export async function uploadScan(req, res, next) {
       });
     }
 
+    const effectiveMime = sigCheck.normalizedMime || req.file.mimetype;
+
     // Stream buffer to GridFS
     const uploadStream = bucket.openUploadStream(req.file.originalname, {
       metadata: {
-        patientId: patient._id.toString(),
-        uploadedBy: req.user.id,
-        mimeType: req.file.mimetype,
+        patientId: targetPatient._id.toString(),
+        uploadedBy: req.user._id.toString(),
+        mimeType: effectiveMime,
       },
     });
 
@@ -69,18 +191,54 @@ export async function uploadScan(req, res, next) {
 
     // Create Scan record in MongoDB
     const scan = await Scan.create({
-      patientId: patient._id,
+      patientId: targetPatient._id,
       fileId,
       originalFilename: req.file.originalname,
-      mimeType: req.file.mimetype,
+      mimeType: effectiveMime,
       fileSize: req.file.size,
       clinicalNotes: clinicalNotes?.trim() || '',
-      uploadedBy: req.user.id,
+      uploadedBy: req.user._id,
+      examinationRequestId: linkedRequest?._id || null,
+      sharedWithDoctor,
+      visibility,
       status: 'uploaded',
     });
 
     // Increment patient scanCount
-    await Patient.findByIdAndUpdate(patient._id, { $inc: { scanCount: 1 } });
+    await Patient.findByIdAndUpdate(targetPatient._id, { $inc: { scanCount: 1 } });
+
+    // Link scan to consultation request and notify doctor if uploaded by patient for consultation
+    if (linkedRequest) {
+      linkedRequest.scanId = scan._id;
+      await linkedRequest.save();
+
+      if (req.user.role === 'patient') {
+        await Notification.create({
+          recipient: linkedRequest.doctor,
+          type: 'SCAN_UPLOADED',
+          title: 'New Patient Chest X-Ray Uploaded',
+          message: `${req.user.name} uploaded radiograph "${scan.originalFilename}" for their accepted consultation.`,
+          link: `/doctor/patients/${targetPatient._id}/scans/${scan._id}`,
+          relatedId: scan._id,
+          relatedModel: 'Scan',
+        }).catch(() => {});
+      }
+    }
+
+    await AuditLog.create({
+      actor: req.user._id,
+      actorName: req.user.name,
+      actorRole: req.user.role,
+      action: 'SCAN_UPLOADED',
+      category: 'SCAN',
+      targetModel: 'Scan',
+      targetId: scan._id,
+      details: {
+        patientId: targetPatient._id,
+        visibility,
+        examinationRequestId: linkedRequest?._id || null,
+      },
+    }).catch(() => {});
 
     return res.status(201).json({
       message: 'Scan uploaded successfully.',
@@ -91,7 +249,7 @@ export async function uploadScan(req, res, next) {
   }
 }
 
-// ─── LIST: Get scans (with optional patient filter) ───────────────────────────
+// ─── LIST: Get scans scoped strictly by role & relationship ─────────────────
 
 /**
  * GET /api/v1/scans
@@ -100,30 +258,122 @@ export async function uploadScan(req, res, next) {
 export async function listScans(req, res, next) {
   try {
     const { patientId, status, page = 1, limit = 10 } = req.query;
+    const parsedPage = Math.max(1, parseInt(page, 10) || 1);
+    const parsedLimit = Math.min(100, Math.max(1, parseInt(limit, 10) || 10));
+    const skip = (parsedPage - 1) * parsedLimit;
 
-    const filter = {};
-    if (patientId) filter.patientId = patientId;
-    if (status) filter.status = status;
+    if (patientId && !isValidObjectId(patientId)) {
+      return res.status(400).json({
+        error: { code: 'INVALID_PATIENT_ID', message: 'Invalid patientId filter.' },
+      });
+    }
 
-    const skip = (parseInt(page, 10) - 1) * parseInt(limit, 10);
+    const conditions = [];
+
+    if (req.user.role === 'patient') {
+      const profileId = req.user.patientProfileId?._id || req.user.patientProfileId;
+      if (!profileId) {
+        return res.json({ scans: [], total: 0, page: parsedPage, pages: 1 });
+      }
+      if (patientId && patientId.toString() !== profileId.toString()) {
+        return res.status(403).json({
+          error: { code: 'FORBIDDEN', message: 'You can only list your own chest X-rays.' },
+        });
+      }
+      conditions.push({ patientId: profileId });
+    } else if (req.user.role === 'doctor') {
+      if (patientId) {
+        const allowed = await canUserAccessPatient(req.user, patientId);
+        if (!allowed) {
+          return res.status(403).json({
+            error: { code: 'FORBIDDEN', message: 'You are not authorized to view scans for this patient.' },
+          });
+        }
+        conditions.push({ patientId });
+        conditions.push({
+          $or: [
+            { uploadedBy: req.user._id },
+            { sharedWithDoctor: req.user._id },
+            { visibility: { $ne: 'private' } },
+          ],
+        });
+      } else {
+        const authorizedPatientIds = await getAuthorizedPatientIdsForDoctor(req.user._id);
+        conditions.push({
+          $or: [
+            { uploadedBy: req.user._id },
+            { sharedWithDoctor: req.user._id },
+            {
+              patientId: { $in: authorizedPatientIds },
+              visibility: { $ne: 'private' },
+            },
+          ],
+        });
+      }
+    } else if (req.user.role === 'admin') {
+      if (patientId) conditions.push({ patientId });
+    } else {
+      return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Access denied.' } });
+    }
+
+    if (status) conditions.push({ status });
+
+    const filter = conditions.length > 1 ? { $and: conditions } : conditions[0] || {};
 
     const [docs, total] = await Promise.all([
       Scan.find(filter)
         .sort({ createdAt: -1 })
         .skip(skip)
-        .limit(parseInt(limit, 10))
-        .populate('patientId', 'name patientId')
-        .populate('uploadedBy', 'name role'),
+        .limit(parsedLimit)
+        .populate('patientId', 'name patientId age gender')
+        .populate('uploadedBy', 'name role')
+        .populate('sharedWithDoctor', 'name department'),
       Scan.countDocuments(filter),
     ]);
 
-    const scans = docs.map((d) => d.toJSON());
+    // Attach accurate doctor review status from real Report records
+    const scanIds = docs.map((d) => d._id);
+    const reportFilter =
+      req.user.role === 'patient'
+        ? { scan: { $in: scanIds }, status: 'FINALIZED', patientCanView: true }
+        : { scan: { $in: scanIds } };
+
+    const linkedReports =
+      scanIds.length > 0
+        ? await Report.find(reportFilter).select('scan status patientCanView finalizedAt').sort({ createdAt: -1 }).lean()
+        : [];
+
+    const reportByScan = new Map();
+    for (const r of linkedReports) {
+      if (r.scan && !reportByScan.has(r.scan.toString())) {
+        reportByScan.set(r.scan.toString(), r);
+      }
+    }
+
+    const scans = docs.map((d) => {
+      const json = d.toJSON();
+      const rep = reportByScan.get(d._id.toString());
+      if (req.user.role === 'patient') {
+        json.reviewStatus = rep ? 'reviewed' : d.visibility === 'shared_with_doctor' ? 'pending_review' : 'private';
+        json.releasedReportId = rep?._id || null;
+      } else {
+        json.reviewStatus = !rep
+          ? 'unreviewed'
+          : rep.status === 'DRAFT'
+            ? 'draft'
+            : rep.patientCanView
+              ? 'finalized_shared'
+              : 'finalized_hidden';
+        json.reportId = rep?._id || null;
+      }
+      return json;
+    });
 
     return res.json({
       scans,
       total,
-      page: parseInt(page, 10),
-      pages: Math.ceil(total / parseInt(limit, 10)),
+      page: parsedPage,
+      pages: Math.ceil(total / parsedLimit) || 1,
     });
   } catch (err) {
     next(err);
@@ -137,9 +387,17 @@ export async function listScans(req, res, next) {
  */
 export async function getScan(req, res, next) {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({
+        error: { code: 'INVALID_SCAN_ID', message: 'Invalid scan ID format.' },
+      });
+    }
+
     const doc = await Scan.findById(req.params.id)
-      .populate('patientId', 'name patientId age gender')
-      .populate('uploadedBy', 'name role');
+      .populate('patientId', 'name patientId age gender assignedDoctor')
+      .populate('uploadedBy', 'name role')
+      .populate('sharedWithDoctor', 'name department')
+      .populate('examinationRequestId', 'status doctor patient createdAt');
 
     if (!doc) {
       return res.status(404).json({
@@ -147,7 +405,39 @@ export async function getScan(req, res, next) {
       });
     }
 
-    return res.json({ scan: doc.toJSON() });
+    const allowed = await canUserAccessScan(req.user, doc);
+    if (!allowed) {
+      return res.status(403).json({
+        error: { code: 'FORBIDDEN', message: 'Access denied to this radiograph study.' },
+      });
+    }
+
+    const reportQuery =
+      req.user.role === 'patient'
+        ? { scan: doc._id, status: 'FINALIZED', patientCanView: true }
+        : { scan: doc._id };
+
+    const report = await Report.findOne(reportQuery)
+      .select('status patientCanView finalizedAt doctor')
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const json = doc.toJSON();
+    if (req.user.role === 'patient') {
+      json.reviewStatus = report ? 'reviewed' : doc.visibility === 'shared_with_doctor' ? 'pending_review' : 'private';
+      json.releasedReportId = report?._id || null;
+    } else {
+      json.reviewStatus = !report
+        ? 'unreviewed'
+        : report.status === 'DRAFT'
+          ? 'draft'
+          : report.patientCanView
+            ? 'finalized_shared'
+            : 'finalized_hidden';
+      json.reportId = report?._id || null;
+    }
+
+    return res.json({ scan: json });
   } catch (err) {
     next(err);
   }
@@ -157,14 +447,27 @@ export async function getScan(req, res, next) {
 
 /**
  * GET /api/v1/scans/:id/image
- * Streams the scan image bytes from GridFS to the browser.
+ * Streams the scan image bytes from GridFS to the authenticated & authorized browser.
  */
 export async function streamScanImage(req, res, next) {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({
+        error: { code: 'INVALID_SCAN_ID', message: 'Invalid scan ID format.' },
+      });
+    }
+
     const scan = await Scan.findById(req.params.id).lean();
     if (!scan) {
       return res.status(404).json({
         error: { code: 'SCAN_NOT_FOUND', message: 'Scan not found.' },
+      });
+    }
+
+    const allowed = await canUserAccessScan(req.user, scan);
+    if (!allowed) {
+      return res.status(403).json({
+        error: { code: 'FORBIDDEN', message: 'Access denied to this radiograph media.' },
       });
     }
 
@@ -177,7 +480,8 @@ export async function streamScanImage(req, res, next) {
 
     res.set({
       'Content-Type': scan.mimeType || 'image/jpeg',
-      'Cache-Control': 'public, max-age=3600',
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
     });
 
     const downloadStream = bucket.openDownloadStream(scan.fileId);
@@ -198,26 +502,45 @@ export async function streamScanImage(req, res, next) {
 
 /**
  * GET /api/v1/scans/:id/heatmap
- * Streams the Grad-CAM heatmap image (populated by Stage 5 ML service).
+ * Streams the Grad-CAM heatmap image (when populated by configured ML service).
  */
 export async function streamScanHeatmap(req, res, next) {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({
+        error: { code: 'INVALID_SCAN_ID', message: 'Invalid scan ID format.' },
+      });
+    }
+
     const scan = await Scan.findById(req.params.id).lean();
     if (!scan) {
       return res.status(404).json({ error: { code: 'SCAN_NOT_FOUND', message: 'Scan not found.' } });
     }
 
+    const allowed = await canUserAccessScan(req.user, scan);
+    if (!allowed) {
+      return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Access denied.' } });
+    }
+
     if (!scan.heatmapFileId) {
       return res.status(404).json({
-        error: { code: 'NO_HEATMAP', message: 'No heatmap available. Run ML analysis first.' },
+        error: { code: 'NO_HEATMAP', message: 'No Grad-CAM heatmap available for this study.' },
       });
     }
 
     const bucket = getGridFSBucket();
-    res.set({ 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=3600' });
+    if (!bucket) {
+      return res.status(503).json({ error: { code: 'GRIDFS_UNAVAILABLE', message: 'GridFS not available.' } });
+    }
+
+    res.set({
+      'Content-Type': 'image/png',
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
     const downloadStream = bucket.openDownloadStream(scan.heatmapFileId);
     downloadStream.on('error', () => {
-      if (!res.headersSent) res.status(404).json({ error: { message: 'Heatmap file not found.' } });
+      if (!res.headersSent) res.status(404).json({ error: { code: 'FILE_NOT_FOUND', message: 'Heatmap file not found.' } });
     });
     downloadStream.pipe(res);
   } catch (err) {
@@ -229,10 +552,15 @@ export async function streamScanHeatmap(req, res, next) {
 
 /**
  * DELETE /api/v1/scans/:id
- * Removes the Scan record and deletes the underlying file from GridFS.
  */
 export async function deleteScan(req, res, next) {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({
+        error: { code: 'INVALID_SCAN_ID', message: 'Invalid scan ID format.' },
+      });
+    }
+
     const scan = await Scan.findById(req.params.id);
     if (!scan) {
       return res.status(404).json({
@@ -240,18 +568,39 @@ export async function deleteScan(req, res, next) {
       });
     }
 
+    if (req.user.role === 'admin') {
+      return res.status(403).json({
+        error: { code: 'FORBIDDEN', message: 'Admin oversight is read-only for clinical radiograph deletion.' },
+      });
+    }
+
+    if (req.user.role === 'patient') {
+      const profileId = req.user.patientProfileId?._id?.toString() || req.user.patientProfileId?.toString();
+      if (!profileId || scan.patientId.toString() !== profileId) {
+        return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Access denied.' } });
+      }
+      if (scan.visibility !== 'private' || scan.examinationRequestId) {
+        return res.status(409).json({
+          error: { code: 'SCAN_SHARED', message: 'Studies shared with a physician consultation cannot be deleted.' },
+        });
+      }
+    } else if (req.user.role === 'doctor') {
+      const allowed = await canUserAccessScan(req.user, scan);
+      if (!allowed) {
+        return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Access denied.' } });
+      }
+    }
+
     const bucket = getGridFSBucket();
 
-    // Delete original file from GridFS
     if (bucket && scan.fileId) {
       try {
         await bucket.delete(scan.fileId);
       } catch {
-        // File may not exist — continue with record deletion
+        // Ignore if already absent
       }
     }
 
-    // Delete heatmap file if present
     if (bucket && scan.heatmapFileId) {
       try {
         await bucket.delete(scan.heatmapFileId);
@@ -260,12 +609,20 @@ export async function deleteScan(req, res, next) {
       }
     }
 
+    await ExaminationRequest.updateMany({ scanId: scan._id }, { $set: { scanId: null } });
     await Scan.findByIdAndDelete(scan._id);
+    await Patient.findByIdAndUpdate(scan.patientId, { $inc: { scanCount: -1 } });
 
-    // Decrement patient scanCount
-    await Patient.findByIdAndUpdate(scan.patientId, {
-      $inc: { scanCount: -1 },
-    });
+    await AuditLog.create({
+      actor: req.user._id,
+      actorName: req.user.name,
+      actorRole: req.user.role,
+      action: 'SCAN_DELETED',
+      category: 'SCAN',
+      targetModel: 'Scan',
+      targetId: scan._id,
+      details: { patientId: scan.patientId },
+    }).catch(() => {});
 
     return res.json({ message: 'Scan deleted successfully.' });
   } catch (err) {

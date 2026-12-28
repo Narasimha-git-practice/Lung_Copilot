@@ -60,7 +60,14 @@ const config = {
     'http://localhost:3000',
     'http://frontend:5173',
     ...(process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(',') : [])
-  ]
+  ],
+  aiServices: {
+    densenetUrl: process.env.DENSENET_SERVICE_URL || process.env.ML_PREDICTION_URL || '',
+    gradcamUrl: process.env.GRADCAM_SERVICE_URL || '',
+    vqaUrl: process.env.VQA_SERVICE_URL || '',
+    timeoutMs: parseInt(process.env.AI_SERVICE_TIMEOUT_MS || '15000', 10),
+  },
+  isDemoAuthEnabled: process.env.NODE_ENV !== 'production' && process.env.ENABLE_DEMO_SEED === 'true',
 };
 
 export default config;

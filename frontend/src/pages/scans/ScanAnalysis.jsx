@@ -1,641 +1,708 @@
 /**
- * ScanAnalysis — AI Diagnostic Analysis & Medical Radiograph Viewer.
- * Designed with Sage Green & Warm White Healthcare Palette.
+ * ScanAnalysis — Honest, authenticated medical radiograph study viewer.
+ * - Fetches original image and optional Grad-CAM heatmap via Axios blob with AbortController
+ * - Displays separate Upload, AI Analysis, and Doctor Review statuses
+ * - Never renders fake fixtures, fake percentages, fake heatmaps, or hardcoded anatomy metadata
  */
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import { useParams, useNavigate, Link } from 'react-router-dom'
 import {
-  ArrowLeft, Loader2, AlertCircle, ScanLine, User, Calendar,
-  HardDrive, Cpu, FileText, Trash2, Activity, ZoomIn, ZoomOut,
-  RotateCw, Maximize2, Download, Brain, CheckCircle, Target,
-  MessageSquare, TrendingUp, Eye, EyeOff, Layers, Sliders, RefreshCw,
-  Stethoscope, ShieldAlert,
+  Loader2, AlertCircle, ScanLine, FileText, Activity,
+  ZoomIn, ZoomOut, RotateCw, Brain, MessageSquare,
+  Layers, Sliders, RefreshCw, ShieldAlert, Lock, ArrowLeft, Info,
 } from 'lucide-react'
-import Navbar from '../../components/common/Navbar'
-import { scansApi } from '../../services/api'
-import { getSampleXrayDataUrl, SAMPLE_SCANS } from '../../utils/sampleXrays'
+import { scansApi, predictionsApi } from '../../services/api'
+import { useAuthenticatedMedia } from '../../hooks/useAuthenticatedMedia'
+import { useAuth } from '../../context/AuthContext'
+import { usePageHeader } from '../../components/common/PageHeaderContext'
 
-/* ─── Helpers ─────────────────────────────────────────────────── */
+const TARGET_CONDITIONS = ['Infiltration', 'Effusion', 'Atelectasis', 'Nodule']
+
 function fmtBytes(b) {
   if (!b) return '—'
   if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`
   return `${(b / (1024 * 1024)).toFixed(2)} MB`
 }
+
 function fmtDate(d) {
   if (!d) return '—'
   return new Date(d).toLocaleString('en-US', {
-    day: '2-digit', month: 'short', year: 'numeric',
-    hour: '2-digit', minute: '2-digit',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
   })
 }
 
-/* ─── Mock AI predictions ─────────────────────────────────────── */
-const PREDICTIONS_BY_TYPE = {
-  nodule: {
-    classification: [
-      { label: 'Malignant Nodule',    pct: 61.4, barColor: 'bg-rose-600' },
-      { label: 'Benign Mass',        pct: 23.1, barColor: 'bg-amber-600' },
-      { label: 'Normal / Clear',      pct: 12.0, barColor: 'bg-sage-600' },
-      { label: 'Adenocarcinoma',     pct: 3.5,  barColor: 'bg-rose-500' },
-    ],
-    topResult:    'Malignant Pulmonary Nodule',
-    confidence:   '61.4%',
-    riskLevel:    'High',
-    riskClass:    'badge-red',
-    findings: [
-      'Dense 2.3 × 1.9 cm focal opacity in the right upper lobe apex',
-      'Spiculated, irregular margins with parenchymal architectural distortion',
-      'No obvious pleural effusion; bilateral costophrenic angles remain clear',
-      'Mediastinal and right hilar prominence suspicious for reactive adenopathy',
-    ],
-    recommendation: 'Urgent pulmonary oncology referral recommended. High-resolution contrast chest CT and CT-guided needle biopsy advised.',
-    boxCoords: { top: '30%', left: '32%', width: '13%', height: '11%' },
-    heatmapCenter: { cx: '38%', cy: '35%' },
-  },
-  consolidation: {
-    classification: [
-      { label: 'Bacterial Pneumonia',  pct: 74.2, barColor: 'bg-amber-600' },
-      { label: 'Atelectasis',         pct: 15.3, barColor: 'bg-sage-600' },
-      { label: 'Pleural Effusion',    pct: 7.1,  barColor: 'bg-sky-600' },
-      { label: 'Normal',              pct: 3.4,  barColor: 'bg-sage-500' },
-    ],
-    topResult:    'Lobar Pneumonic Consolidation',
-    confidence:   '74.2%',
-    riskLevel:    'Moderate',
-    riskClass:    'badge-amber',
-    findings: [
-      'Heterogeneous opacity in right lower lung zone with air bronchograms',
-      'Mild blunting of the right lateral costophrenic sulcus',
-      'Cardiac silhouette normal in size with cardiothoracic ratio ~0.49',
-      'No pneumothorax or rib fracture identified',
-    ],
-    recommendation: 'Targeted antimicrobial therapy for community-acquired pneumonia. Repeat PA radiograph in 4–6 weeks to document resolution.',
-    boxCoords: { top: '58%', left: '30%', width: '18%', height: '15%' },
-    heatmapCenter: { cx: '39%', cy: '65%' },
-  },
-  normal: {
-    classification: [
-      { label: 'Normal / Clear',       pct: 94.8, barColor: 'bg-sage-600' },
-      { label: 'Benign Fibrosis',     pct: 3.2,  barColor: 'bg-sage-400' },
-      { label: 'Atelectasis',         pct: 1.2,  barColor: 'bg-warm-400' },
-      { label: 'Suspicious Lesion',   pct: 0.8,  barColor: 'bg-rose-500' },
-    ],
-    topResult:    'Clear Bilateral Lung Fields',
-    confidence:   '94.8%',
-    riskLevel:    'Low',
-    riskClass:    'badge-green',
-    findings: [
-      'Bilateral lung parenchyma well-aerated without focal consolidation',
-      'No pulmonary nodule, mass, or interstitial infiltration identified',
-      'Cardiothoracic ratio within normal physiological limits (<0.50)',
-      'Costophrenic angles sharp; diaphragmatic contours intact',
-    ],
-    recommendation: 'No acute cardiopulmonary disease identified. Routine age-appropriate health maintenance recommended.',
-    boxCoords: null,
-    heatmapCenter: null,
-  },
+const REVIEW_LABELS = {
+  unreviewed: { label: 'Awaiting Doctor Review', cls: 'badge-amber' },
+  draft: { label: 'Draft Report Saved', cls: 'badge-amber' },
+  finalized_hidden: { label: 'Finalized (Private to Chart)', cls: 'badge-sage' },
+  finalized_shared: { label: 'Finalized & Released', cls: 'badge-green' },
+  reviewed: { label: 'Doctor Report Available', cls: 'badge-green' },
+  pending_review: { label: 'Shared for Doctor Review', cls: 'badge-amber' },
+  private: { label: 'Private Study (Not Shared)', cls: 'badge-gray' },
 }
 
-const STATUS_CONFIG = {
-  uploaded:   { label: 'Uploaded',         cls: 'badge-sage'   },
-  queued:     { label: 'Queued',           cls: 'badge-amber'  },
-  processing: { label: 'Analyzing',        cls: 'badge-blue'   },
-  complete:   { label: 'Analysis Complete',cls: 'badge-green'  },
-  failed:     { label: 'Failed',           cls: 'badge-red'    },
-}
-
-/* ─── Interactive Image Viewer ────────────────────────────────── */
-function ImageViewer({
-  scan,
-  dataUrl,
-  predictions,
-  showHeatmap,
-  setShowHeatmap,
-  heatmapOpacity,
-  setHeatmapOpacity,
-  showBoundingBox,
-  setShowBoundingBox,
-  invertColors,
-  setInvertColors,
-}) {
+function ImageViewer({ scan, scanId }) {
   const [zoom, setZoom] = useState(1)
   const [rotation, setRotation] = useState(0)
-  const [imgError, setImgError] = useState(false)
+  const [pan, setPan] = useState({ x: 0, y: 0 })
+  const [dragging, setDragging] = useState(false)
+  const [dragOrigin, setDragOrigin] = useState({ x: 0, y: 0 })
+  const [invertColors, setInvertColors] = useState(false)
+  // Default strictly to original image (heatmap off unless user enables & real heatmap exists)
+  const [showHeatmap, setShowHeatmap] = useState(false)
+  const [heatmapOpacity, setHeatmapOpacity] = useState(65)
+  const [mediaRetry, setMediaRetry] = useState(0)
 
-  const imageSrc = !imgError && scan?.fileId && !scan?._id?.startsWith('sample-')
-    ? scansApi.getImageUrl(scan._id)
-    : (dataUrl || getSampleXrayDataUrl('nodule'))
+  const isDicom = scan?.mimeType === 'application/dicom'
+  const baseMedia = useAuthenticatedMedia(
+    scansApi.getImagePath(scanId),
+    Boolean(scan && !isDicom),
+    mediaRetry
+  )
+  const heatmapMedia = useAuthenticatedMedia(
+    scansApi.getHeatmapPath(scanId),
+    Boolean(scan?.heatmapUrl && showHeatmap),
+    mediaRetry
+  )
 
-  const handleReset = () => {
+  const hasHeatmap = Boolean(scan?.heatmapUrl)
+
+  const handleReset = useCallback(() => {
     setZoom(1)
     setRotation(0)
+    setPan({ x: 0, y: 0 })
+    setInvertColors(false)
+  }, [])
+
+  const handleKeyDown = (e) => {
+    if (e.key === '+' || e.key === '=') {
+      e.preventDefault()
+      setZoom((z) => Math.min(4, Number((z + 0.2).toFixed(2))))
+    } else if (e.key === '-') {
+      e.preventDefault()
+      setZoom((z) => Math.max(0.5, Number((z - 0.2).toFixed(2))))
+    } else if (e.key.toLowerCase() === 'r') {
+      e.preventDefault()
+      setRotation((r) => (r + 90) % 360)
+    } else if (e.key === '0') {
+      e.preventDefault()
+      handleReset()
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault()
+      setPan((p) => ({ ...p, x: p.x - 20 }))
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault()
+      setPan((p) => ({ ...p, x: p.x + 20 }))
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      setPan((p) => ({ ...p, y: p.y - 20 }))
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      setPan((p) => ({ ...p, y: p.y + 20 }))
+    }
   }
 
   return (
-    <div className="card overflow-hidden flex flex-col h-full bg-white border border-warm-300 shadow-card">
-      {/* Top Controls Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-warm-200 bg-white flex-shrink-0">
-        <div className="flex items-center gap-2">
-          <ScanLine className="w-4 h-4 text-sage-600" />
-          <span className="text-xs font-bold text-forest">Diagnostic PACS Viewer</span>
-          <span className="badge badge-sage text-[10px]">DenseNet-121 Grad-CAM</span>
+    <div
+      className="card overflow-hidden flex flex-col bg-white border border-warm-300 shadow-card outline-none focus:ring-2 focus:ring-sage-600"
+      tabIndex={0}
+      onKeyDown={handleKeyDown}
+      aria-label="Radiograph image viewer. Use plus and minus keys to zoom, arrow keys to pan, R to rotate, and 0 to reset."
+    >
+      {/* Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-warm-200 bg-white">
+        <div className="flex items-center gap-2 min-w-0">
+          <ScanLine className="w-4 h-4 text-sage-600 flex-shrink-0" />
+          <span className="text-sm font-bold text-forest truncate">Radiograph Viewer</span>
         </div>
 
-        {/* Action controls */}
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
-            className={`btn-sm ${showHeatmap ? 'btn-primary' : 'btn-secondary'} text-xs`}
-            onClick={() => setShowHeatmap(!showHeatmap)}
-            title="Toggle Grad-CAM Heatmap"
+            type="button"
+            disabled={!hasHeatmap}
+            onClick={() => setShowHeatmap((v) => !v)}
+            title={
+              hasHeatmap
+                ? 'Toggle Grad-CAM attention overlay'
+                : 'Grad-CAM overlay unavailable until the AI heatmap service processes this study'
+            }
+            className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 ${
+              !hasHeatmap
+                ? 'bg-warm-100 text-text-muted cursor-not-allowed'
+                : showHeatmap
+                  ? 'btn-primary'
+                  : 'btn-secondary'
+            }`}
           >
             <Layers className="w-3.5 h-3.5" />
-            <span>Heatmap</span>
+            <span>Overlay</span>
           </button>
 
           <button
-            className={`btn-sm ${showBoundingBox ? 'btn-primary' : 'btn-secondary'} text-xs`}
-            onClick={() => setShowBoundingBox(!showBoundingBox)}
-            title="Toggle Lesion Detection Box"
-          >
-            <Target className="w-3.5 h-3.5" />
-            <span>ROI Box</span>
-          </button>
-
-          <button
-            className={`btn-sm ${invertColors ? 'btn-primary' : 'btn-secondary'} text-xs`}
-            onClick={() => setInvertColors(!invertColors)}
-            title="Invert Negative Grayscale"
+            type="button"
+            onClick={() => setInvertColors((v) => !v)}
+            className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 ${
+              invertColors ? 'btn-primary' : 'btn-secondary'
+            }`}
+            title="Invert grayscale contrast (shortcut: none)"
           >
             <Sliders className="w-3.5 h-3.5" />
             <span>Invert</span>
           </button>
 
-          <div className="w-[1px] h-5 bg-warm-300 mx-1" />
-
-          {/* Zoom & Rotate */}
           <button
-            className="w-7 h-7 rounded-lg flex items-center justify-center bg-warm-100 hover:bg-sage-100 text-forest transition-colors"
-            onClick={() => setZoom(z => Math.max(0.6, z - 0.2))}
-            title="Zoom Out"
+            type="button"
+            onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.2).toFixed(2))))}
+            className="min-w-[38px] min-h-[38px] rounded-lg flex items-center justify-center bg-warm-100 hover:bg-sage-100 text-forest"
+            aria-label="Zoom out"
           >
-            <ZoomOut className="w-3.5 h-3.5" />
+            <ZoomOut className="w-4 h-4" />
           </button>
-          <span className="text-xs w-10 text-center font-mono font-medium text-forest">
+          <span className="text-xs w-11 text-center font-mono font-medium text-forest">
             {Math.round(zoom * 100)}%
           </span>
           <button
-            className="w-7 h-7 rounded-lg flex items-center justify-center bg-warm-100 hover:bg-sage-100 text-forest transition-colors"
-            onClick={() => setZoom(z => Math.min(3, z + 0.2))}
-            title="Zoom In"
+            type="button"
+            onClick={() => setZoom((z) => Math.min(4, Number((z + 0.2).toFixed(2))))}
+            className="min-w-[38px] min-h-[38px] rounded-lg flex items-center justify-center bg-warm-100 hover:bg-sage-100 text-forest"
+            aria-label="Zoom in"
           >
-            <ZoomIn className="w-3.5 h-3.5" />
+            <ZoomIn className="w-4 h-4" />
           </button>
           <button
-            className="w-7 h-7 rounded-lg flex items-center justify-center bg-warm-100 hover:bg-sage-100 text-forest transition-colors"
-            onClick={() => setRotation(r => (r + 90) % 360)}
-            title="Rotate 90°"
+            type="button"
+            onClick={() => setRotation((r) => (r + 90) % 360)}
+            className="min-w-[38px] min-h-[38px] rounded-lg flex items-center justify-center bg-warm-100 hover:bg-sage-100 text-forest"
+            aria-label="Rotate 90 degrees"
           >
-            <RotateCw className="w-3.5 h-3.5" />
+            <RotateCw className="w-4 h-4" />
           </button>
           <button
-            className="w-7 h-7 rounded-lg flex items-center justify-center bg-warm-100 hover:bg-sage-100 text-forest transition-colors"
+            type="button"
             onClick={handleReset}
-            title="Reset View"
+            className="min-h-[38px] px-2.5 rounded-lg flex items-center gap-1 bg-warm-100 hover:bg-sage-100 text-forest text-xs font-medium"
+            title="Reset zoom, pan, and rotation (0)"
           >
             <RefreshCw className="w-3.5 h-3.5" />
+            <span>Reset</span>
           </button>
         </div>
       </div>
 
-      {/* Heatmap Opacity Bar (if enabled) */}
-      {showHeatmap && (
-        <div className="flex items-center gap-3 px-4 py-2 text-xs bg-sage-50 border-b border-sage-200">
-          <span className="text-forest font-semibold text-[11px]">Grad-CAM Opacity:</span>
+      {/* Overlay opacity bar (only when real heatmap is enabled and loaded) */}
+      {showHeatmap && hasHeatmap && (
+        <div className="flex flex-wrap items-center gap-3 px-4 py-2 text-xs bg-sage-50 border-b border-sage-200">
+          <label htmlFor="gradcam-opacity" className="text-forest font-semibold">
+            Grad-CAM Opacity:
+          </label>
           <input
+            id="gradcam-opacity"
             type="range"
             min="10"
             max="100"
             value={heatmapOpacity}
             onChange={(e) => setHeatmapOpacity(Number(e.target.value))}
-            className="w-36 accent-sage-600 cursor-pointer h-1.5 rounded-lg"
+            className="w-36 accent-sage-600 cursor-pointer"
           />
-          <span className="font-mono text-forest font-bold text-[11px]">{heatmapOpacity}%</span>
-          <span className="text-text-muted text-[10px] ml-auto">Visualizing DenseNet-121 Layer 4 Feature Maps</span>
-        </div>
-      )}
-
-      {/* Main Viewport Container (Dark medical viewing cassette) */}
-      <div
-        className="relative flex-1 flex items-center justify-center overflow-hidden select-none bg-[#02050b]"
-        style={{ minHeight: '440px' }}
-      >
-        <div
-          className="relative transition-transform duration-200 ease-out"
-          style={{
-            transform: `scale(${zoom}) rotate(${rotation}deg)`,
-            filter: invertColors ? 'invert(1) hue-rotate(180deg)' : 'none',
-          }}
-        >
-          {/* Base Radiograph */}
-          <img
-            src={imageSrc}
-            alt="Chest Radiograph"
-            className="max-h-[500px] max-w-full object-contain pointer-events-none rounded shadow-2xl"
-            onError={() => setImgError(true)}
-          />
-
-          {/* Grad-CAM Thermal Heatmap */}
-          {showHeatmap && predictions.heatmapCenter && (
-            <div
-              className="absolute pointer-events-none rounded-full transition-opacity"
-              style={{
-                top: predictions.heatmapCenter.cy,
-                left: predictions.heatmapCenter.cx,
-                width: '140px',
-                height: '140px',
-                transform: 'translate(-50%, -50%)',
-                background: 'radial-gradient(circle, rgba(239,68,68,0.95) 0%, rgba(245,158,11,0.8) 35%, rgba(16,185,129,0.5) 65%, transparent 100%)',
-                opacity: heatmapOpacity / 100,
-                mixBlendMode: 'screen',
-                filter: 'blur(8px)',
-              }}
-            />
-          )}
-
-          {/* ROI Bounding Box */}
-          {showBoundingBox && predictions.boxCoords && (
-            <div
-              className="absolute border-2 border-dashed border-rose-500 rounded bg-rose-500/15 pointer-events-none animate-pulse"
-              style={{
-                top: predictions.boxCoords.top,
-                left: predictions.boxCoords.left,
-                width: predictions.boxCoords.width,
-                height: predictions.boxCoords.height,
-              }}
-            >
-              <div className="absolute -top-6 left-0 bg-rose-600 text-white font-mono text-[9px] font-bold px-1.5 py-0.5 rounded shadow">
-                Lesion ROI · {predictions.topResult.split(' ')[0]} ({predictions.confidence})
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Footer Info Strip */}
-      <div className="flex items-center justify-between px-4 py-2.5 text-xs bg-warm-50 border-t border-warm-200 flex-shrink-0">
-        <span className="text-text-secondary font-medium text-[11px]">
-          Modality: <strong className="text-forest">Digital Chest Radiograph (PA Erect View)</strong>
-        </span>
-        <div className="flex items-center gap-1.5">
-          <span className="w-2 h-2 rounded-full bg-sage-600" />
-          <span className="text-forest text-[11px] font-medium">Diagnostic Layer Synchronized</span>
-        </div>
-      </div>
-    </div>
-  )
-}
-
-/* ─── AI Results Sidebar Panel ────────────────────────────────── */
-function AIResultsPanel({ scan, predictions, scanId }) {
-  const [showBars, setShowBars] = useState(false)
-
-  useEffect(() => {
-    const t = setTimeout(() => setShowBars(true), 250)
-    return () => clearTimeout(t)
-  }, [predictions])
-
-  return (
-    <div className="space-y-4">
-      {/* Header */}
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <Brain className="w-4 h-4 text-sage-600" />
-          <span className="text-sm font-bold text-forest">AI Multimodal Diagnostics</span>
-        </div>
-        <span className={`badge ${predictions.riskClass}`}>
-          {predictions.riskLevel} Risk
-        </span>
-      </div>
-
-      {/* Top Diagnosis Card */}
-      <div
-        className={`rounded-xl p-4 border transition-all ${
-          predictions.riskLevel === 'High'
-            ? 'bg-rose-50 border-rose-200 text-rose-900'
-            : (predictions.riskLevel === 'Moderate' ? 'bg-amber-50 border-amber-200 text-amber-900' : 'bg-sage-50 border-sage-200 text-forest')
-        }`}
-      >
-        <div className="flex items-center justify-between">
-          <p className="text-[11px] uppercase tracking-wider font-bold opacity-80">Primary Detection</p>
-          <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-white/70 font-semibold border border-warm-300">
-            DenseNet-121
+          <span className="font-mono font-bold text-forest">{heatmapOpacity}%</span>
+          <span className="text-text-secondary">
+            Attention maps highlight model focus areas and are not confirmed lesions.
           </span>
         </div>
-        <p className="text-base font-bold mt-1 text-forest">{predictions.topResult}</p>
-        <p className="text-xs mt-1 text-text-secondary">
-          Model Confidence:{' '}
-          <span className="font-bold text-forest">{predictions.confidence}</span>
-        </p>
-      </div>
-
-      {/* Class Probabilities Progress Bars */}
-      <div className="space-y-2.5">
-        <p className="section-title">Differential Classification</p>
-        {predictions.classification.map(({ label, pct, barColor }) => (
-          <div key={label}>
-            <div className="flex items-center justify-between mb-1 text-xs">
-              <span className="text-text-secondary font-medium">{label}</span>
-              <span className="font-mono font-bold text-forest">{pct}%</span>
-            </div>
-            <div className="w-full bg-warm-200 h-2 rounded-full overflow-hidden">
-              <div
-                className={`h-full ${barColor} rounded-full`}
-                style={{
-                  width: showBars ? `${pct}%` : '0%',
-                  transition: 'width 0.8s cubic-bezier(0.4, 0, 0.2, 1)',
-                }}
-              />
-            </div>
-          </div>
-        ))}
-      </div>
-
-      {/* Key Radiological Findings */}
-      <div>
-        <p className="section-title mb-1.5">Radiological Findings</p>
-        <div className="space-y-1.5">
-          {predictions.findings.map((f, i) => (
-            <div key={i} className="flex items-start gap-2 p-2.5 rounded-lg bg-warm-50 border border-warm-200">
-              <Target className="w-3.5 h-3.5 text-sage-600 mt-0.5 flex-shrink-0" />
-              <p className="text-xs text-forest leading-relaxed">{f}</p>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      {/* Clinical Recommendation */}
-      <div className="p-3.5 rounded-xl bg-sage-50 border border-sage-200 space-y-1">
-        <p className="text-xs font-bold text-sage-800 flex items-center gap-1.5">
-          <Activity className="w-3.5 h-3.5 text-sage-600" />
-          Clinical Action Plan
-        </p>
-        <p className="text-xs text-text-secondary leading-relaxed">
-          {predictions.recommendation}
-        </p>
-      </div>
-
-      {/* Navigation & Action Buttons */}
-      <div className="flex flex-col gap-2 pt-2">
-        <div className="grid grid-cols-2 gap-2">
-          <Link
-            to={`/reports/${scanId}`}
-            className="btn-primary btn-sm justify-center text-xs py-2 shadow-sm"
-          >
-            <FileText className="w-3.5 h-3.5" />
-            Full Report
-          </Link>
-          <Link
-            to={`/vqa/${scanId}`}
-            className="btn-secondary btn-sm justify-center text-xs py-2"
-          >
-            <MessageSquare className="w-3.5 h-3.5 text-sage-600" />
-            Consult AI
-          </Link>
-        </div>
-      </div>
-    </div>
-  )
-}
-
-/* ─── Metadata Panel ──────────────────────────────────────────── */
-function MetadataPanel({ scan, patient }) {
-  const metaRows = [
-    { label: 'Patient Name',       val: patient?.name || scan?.patientId?.name || 'K. Vijayaraghavan' },
-    { label: 'Patient ID',         val: patient?.patientId || scan?.patientId?.patientId || 'PAT-001' },
-    { label: 'Age / Gender',       val: `${patient?.age || scan?.patientId?.age || 54} yrs · ${patient?.gender || scan?.patientId?.gender || 'Male'}` },
-    { label: 'Study Modality',     val: 'Digital Chest Radiograph (PA View)' },
-    { label: 'Radiation Factor',   val: '120 kVp · 4.0 mAs' },
-    { label: 'Matrix Resolution',  val: '1024 × 1024 (16-bit grayscale)' },
-    { label: 'Storage Node',       val: scan?.fileId ? `gridfs://${scan.fileId.slice(-8)}` : 'Memory Buffer' },
-    { label: 'Acquisition Time',   val: fmtDate(scan?.createdAt || new Date()) },
-    { label: 'Attending Clinician',val: scan?.uploadedBy?.name || 'Dr. K. Radhakrishnan, MD, DM' },
-  ]
-
-  return (
-    <div className="space-y-4 text-xs">
-      <p className="section-title">DICOM & Acquisition Parameters</p>
-      <div className="card divide-y divide-warm-200 rounded-xl overflow-hidden bg-white border border-warm-300">
-        {metaRows.map(({ label, val }) => (
-          <div key={label} className="flex justify-between items-center px-4 py-2.5">
-            <span className="text-text-secondary">{label}</span>
-            <span className="font-semibold text-forest font-mono text-right">{val}</span>
-          </div>
-        ))}
-      </div>
-
-      {scan?.clinicalNotes && (
-        <div className="p-4 rounded-xl bg-warm-50 border border-warm-200 space-y-1">
-          <p className="text-[10px] font-bold text-text-muted uppercase">Clinical Notes</p>
-          <p className="text-forest text-xs leading-relaxed">{scan.clinicalNotes}</p>
-        </div>
       )}
+
+      {/* Main Viewport */}
+      <div
+        className="relative flex items-center justify-center overflow-hidden select-none bg-[#0b1218] min-h-[340px] sm:min-h-[460px]"
+        onMouseDown={(e) => {
+          if (baseMedia.status !== 'ready') return
+          setDragging(true)
+          setDragOrigin({ x: e.clientX - pan.x, y: e.clientY - pan.y })
+        }}
+        onMouseMove={(e) => {
+          if (!dragging) return
+          setPan({ x: e.clientX - dragOrigin.x, y: e.clientY - dragOrigin.y })
+        }}
+        onMouseUp={() => setDragging(false)}
+        onMouseLeave={() => setDragging(false)}
+      >
+        {isDicom ? (
+          <div className="p-8 text-center max-w-md space-y-2 text-warm-100">
+            <Info className="w-8 h-8 mx-auto text-sage-300" />
+            <p className="text-sm font-semibold">DICOM Preview Unavailable</p>
+            <p className="text-xs text-warm-200 leading-relaxed">
+              This study was stored as <span className="font-mono">application/dicom</span>. Browser pixel preview requires a dedicated DICOM renderer.
+            </p>
+          </div>
+        ) : baseMedia.status === 'loading' ? (
+          <div className="flex flex-col items-center gap-3 text-warm-100 p-8">
+            <Loader2 className="w-7 h-7 animate-spin text-sage-300" />
+            <p className="text-xs">Loading authenticated radiograph from GridFS...</p>
+          </div>
+        ) : baseMedia.status !== 'ready' ? (
+          <div className="p-8 text-center max-w-md space-y-3 text-warm-100">
+            {baseMedia.status === 'unauthorized' || baseMedia.status === 'forbidden' ? (
+              <Lock className="w-8 h-8 mx-auto text-rose-400" />
+            ) : (
+              <AlertCircle className="w-8 h-8 mx-auto text-amber-400" />
+            )}
+            <p className="text-sm font-semibold capitalize">
+              {baseMedia.status === 'missing'
+                ? 'Image Not Found'
+                : baseMedia.status === 'corrupt'
+                  ? 'Corrupt Image Data'
+                  : baseMedia.status === 'unsupported'
+                    ? 'Unsupported Format'
+                    : baseMedia.status === 'forbidden'
+                      ? 'Access Denied'
+                      : baseMedia.status === 'unauthorized'
+                        ? 'Authentication Required'
+                        : 'Unable to Load Image'}
+            </p>
+            <p className="text-xs text-warm-200 leading-relaxed">{baseMedia.errorMessage}</p>
+            {baseMedia.status !== 'forbidden' && (
+              <button
+                type="button"
+                onClick={() => setMediaRetry((n) => n + 1)}
+                className="btn-secondary text-xs min-h-[40px]"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Retry Image</span>
+              </button>
+            )}
+          </div>
+        ) : (
+          <div
+            className={`relative ${dragging ? 'cursor-grabbing' : 'cursor-grab'}`}
+            style={{
+              transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom}) rotate(${rotation}deg)`,
+              transition: dragging ? 'none' : 'transform 0.15s ease-out',
+              filter: invertColors ? 'invert(1)' : 'none',
+            }}
+          >
+            <img
+              src={baseMedia.objectUrl}
+              alt={scan?.originalFilename || 'Chest radiograph'}
+              className="max-h-[460px] max-w-full object-contain pointer-events-none rounded"
+              onError={baseMedia.markCorrupt}
+            />
+            {showHeatmap && heatmapMedia.status === 'ready' && (
+              <img
+                src={heatmapMedia.objectUrl}
+                alt="Grad-CAM attention overlay"
+                className="absolute inset-0 w-full h-full object-contain pointer-events-none"
+                style={{ opacity: heatmapOpacity / 100, mixBlendMode: 'screen' }}
+              />
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Footer Info */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs bg-warm-50 border-t border-warm-200">
+        <span className="text-text-secondary font-mono truncate">
+          {scan?.originalFilename} · {scan?.mimeType} · {fmtBytes(scan?.fileSize)}
+        </span>
+        <span className="text-text-muted">
+          {hasHeatmap
+            ? showHeatmap
+              ? 'Overlay active (drag to pan)'
+              : 'Original image (drag to pan, +/- zoom)'
+            : 'Original image only (no Grad-CAM generated)'}
+        </span>
+      </div>
     </div>
   )
 }
 
-/* ─── Main ScanAnalysis Component ─────────────────────────────── */
-export default function ScanAnalysis() {
-  const { id } = useParams()
+export default function ScanAnalysis({ scanIdOverride, patientIdContext }) {
+  const params = useParams()
+  const scanId = scanIdOverride || params.scanId || params.id
   const navigate = useNavigate()
+  const { user, isDoctor, isAdmin } = useAuth()
 
-  const [scan, setScan]               = useState(null)
-  const [loading, setLoading]         = useState(true)
-  const [activeTab, setActiveTab]     = useState('analysis') // 'analysis' | 'metadata'
+  const [scan, setScan] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState(null)
+  const [activeTab, setActiveTab] = useState('analysis')
 
-  // Diagnostic overlay states
-  const [showHeatmap, setShowHeatmap]         = useState(true)
-  const [heatmapOpacity, setHeatmapOpacity]   = useState(75)
-  const [showBoundingBox, setShowBoundingBox] = useState(true)
-  const [invertColors, setInvertColors]       = useState(false)
+  const [predictionState, setPredictionState] = useState({
+    loading: false,
+    status: 'not_checked',
+    data: null,
+    supportedLabels: TARGET_CONDITIONS,
+    message: '',
+    error: '',
+  })
 
-  // Find sample preset or fallback
-  const sampleMatch = SAMPLE_SCANS.find(s => s.id === id) || SAMPLE_SCANS[0]
-  const sampleType = id?.includes('consolidation') ? 'consolidation' : (id?.includes('normal') ? 'normal' : 'nodule')
-  const predictions = PREDICTIONS_BY_TYPE[sampleType] || PREDICTIONS_BY_TYPE.nodule
+  const backDestination =
+    isDoctor && (patientIdContext || scan?.patientId?._id)
+      ? `/doctor/patients/${patientIdContext || scan.patientId._id}/scans`
+      : isDoctor
+        ? '/doctor/scan-history'
+        : user?.role === 'patient'
+          ? '/patient/my-results'
+          : '/admin/scans'
+
+  usePageHeader(
+    'Radiograph Study Inspection',
+    backDestination,
+    isDoctor && scan ? (
+      <div className="flex items-center gap-2">
+        <Link
+          to={`/doctor/patients/${scan.patientId?._id || scan.patientId}/reports/new?scanId=${scan._id}`}
+          className="btn-secondary min-h-[40px] text-xs px-3"
+        >
+          <FileText className="w-3.5 h-3.5" />
+          <span className="hidden sm:inline">Draft Report</span>
+        </Link>
+        <Link
+          to={`/doctor/patients/${scan.patientId?._id || scan.patientId}/scans/${scan._id}/chat`}
+          className="btn-primary min-h-[40px] text-xs px-3"
+        >
+          <MessageSquare className="w-3.5 h-3.5" />
+          <span className="hidden sm:inline">Ask AI</span>
+        </Link>
+      </div>
+    ) : null
+  )
+
+  const loadStudy = useCallback(async (signal) => {
+    setLoading(true)
+    setLoadError(null)
+    setScan(null)
+    try {
+      const [scanRes, predRes] = await Promise.all([
+        scansApi.get(scanId, { signal }),
+        predictionsApi.get(scanId, { signal }).catch((err) => ({
+          _isNetworkError: true,
+          err,
+        })),
+      ])
+
+      if (signal?.aborted) return
+      setScan(scanRes.data.scan)
+
+      if (predRes?._isNetworkError) {
+        setPredictionState({
+          loading: false,
+          status: 'unavailable',
+          data: null,
+          supportedLabels: TARGET_CONDITIONS,
+          message: '',
+          error:
+            predRes.err?.response?.data?.error?.message ||
+            'Unable to reach prediction service.',
+        })
+      } else {
+        setPredictionState({
+          loading: false,
+          status: predRes.data?.status || 'not_configured',
+          data: predRes.data?.prediction || null,
+          supportedLabels: predRes.data?.supportedLabels || TARGET_CONDITIONS,
+          message: predRes.data?.message || '',
+          error: '',
+        })
+      }
+    } catch (err) {
+      if (err.name === 'CanceledError' || err.code === 'ERR_CANCELED') return
+      const httpStatus = err.response?.status
+      const msg =
+        err.response?.data?.error?.message ||
+        err.response?.data?.message ||
+        'Unable to load radiograph study.'
+      setLoadError({ status: httpStatus || 500, message: msg })
+    } finally {
+      if (!signal?.aborted) setLoading(false)
+    }
+  }, [scanId])
 
   useEffect(() => {
-    let isMounted = true
+    const controller = new AbortController()
+    if (scanId) loadStudy(controller.signal)
+    return () => controller.abort()
+  }, [scanId, loadStudy])
 
-    async function loadScanData() {
-      setLoading(true)
-      try {
-        if (id && !id.startsWith('sample-')) {
-          const res = await scansApi.get(id)
-          if (isMounted && res.data?.scan) {
-            setScan(res.data.scan)
-            setLoading(false)
-            return
-          }
-        }
-      } catch (err) {
-        console.warn('API scan lookup failed, activating presentation demo mode:', err.message)
+  const handleRunAnalysis = async () => {
+    setPredictionState((prev) => ({ ...prev, loading: true, error: '' }))
+    try {
+      const res = await predictionsApi.run(scan._id)
+      setPredictionState({
+        loading: false,
+        status: res.data?.status || 'not_configured',
+        data: res.data?.prediction || null,
+        supportedLabels: res.data?.supportedLabels || TARGET_CONDITIONS,
+        message: res.data?.message || '',
+        error: '',
+      })
+      if (res.data?.status === 'complete') {
+        loadStudy()
       }
-
-      // Fallback mock scan
-      if (isMounted) {
-        setScan({
-          _id: id || 'sample-nodule',
-          fileId: null,
-          originalFilename: sampleMatch.title + '.png',
-          fileSize: 489210,
-          status: 'complete',
-          createdAt: new Date().toISOString(),
-          clinicalNotes: sampleMatch.notes,
-          patientId: {
-            name: 'K. Vijayaraghavan',
-            patientId: 'PAT-001',
-            age: 54,
-            gender: 'Male',
-          },
-          uploadedBy: {
-            name: 'Dr. K. Radhakrishnan, MD, DM',
-            role: 'doctor',
-          },
-        })
-        setLoading(false)
-      }
+    } catch (err) {
+      setPredictionState((prev) => ({
+        ...prev,
+        loading: false,
+        status: 'unavailable',
+        error:
+          err.response?.data?.error?.message ||
+          'Network or server error contacting AI prediction endpoint.',
+      }))
     }
-
-    loadScanData()
-    return () => { isMounted = false }
-  }, [id, sampleMatch])
+  }
 
   if (loading) {
     return (
-      <div className="flex flex-col h-full bg-warm-50 text-forest">
-        <Navbar title="Scan Analysis" backTo="/scans" />
-        <div className="flex-1 flex flex-col items-center justify-center gap-3">
-          <Loader2 className="w-8 h-8 text-sage-600 animate-spin" />
-          <p className="text-text-secondary text-xs font-medium">Loading radiograph and neural activations…</p>
+      <div className="p-12 flex flex-col items-center justify-center gap-3">
+        <Loader2 className="w-8 h-8 text-sage-600 animate-spin" />
+        <p className="text-sm text-text-secondary font-medium">Loading study metadata...</p>
+      </div>
+    )
+  }
+
+  if (loadError || !scan) {
+    return (
+      <div className="p-6 max-w-lg mx-auto my-8 card bg-white border border-warm-300 p-8 text-center space-y-4">
+        <div className="w-12 h-12 mx-auto rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center">
+          <ShieldAlert className="w-6 h-6" />
+        </div>
+        <h2 className="text-lg font-bold text-forest">
+          {loadError?.status === 403
+            ? 'Access Denied'
+            : loadError?.status === 400
+              ? 'Invalid Study Identifier'
+              : 'Radiograph Study Not Found'}
+        </h2>
+        <p className="text-sm text-text-secondary">
+          {loadError?.message || 'The requested study could not be loaded.'}
+        </p>
+        <div className="flex flex-wrap justify-center gap-2 pt-2">
+          <button
+            type="button"
+            onClick={() => navigate(backDestination)}
+            className="btn-secondary min-h-[44px] text-sm"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            <span>Back</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => loadStudy()}
+            className="btn-primary min-h-[44px] text-sm"
+          >
+            <RefreshCw className="w-4 h-4" />
+            <span>Retry</span>
+          </button>
         </div>
       </div>
     )
   }
 
-  const statusCfg = STATUS_CONFIG[scan?.status] || STATUS_CONFIG.complete
+  const reviewBadge = REVIEW_LABELS[scan.reviewStatus] || REVIEW_LABELS.unreviewed
+  const conditions = predictionState.data?.conditions || []
+  const hasRealPredictions = predictionState.status === 'complete' && conditions.length > 0
 
   return (
-    <div className="flex flex-col h-full bg-warm-50 text-forest">
-      <Navbar
-        title="Radiological Diagnostics & Localization"
-        backTo="/scans"
-        actions={
-          <div className="flex items-center gap-2">
-            <Link to={`/reports/${scan?._id || 'sample-nodule'}`} className="btn-secondary btn-sm text-xs">
-              <FileText className="w-3.5 h-3.5" />
-              <span>Full Report</span>
-            </Link>
-            <Link to={`/vqa/${scan?._id || 'sample-nodule'}`} className="btn-primary btn-sm text-xs">
-              <MessageSquare className="w-3.5 h-3.5" />
-              <span>Consult AI</span>
-            </Link>
+    <div className="p-4 sm:p-6 max-w-7xl mx-auto space-y-5 animate-fade-in">
+      {/* Study Identity & 3 Separate Status Indicators */}
+      <div className="card p-4 sm:p-5 bg-white border border-warm-300 shadow-card flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="flex items-start gap-3 min-w-0">
+          <Activity className="w-5 h-5 text-sage-600 mt-0.5 flex-shrink-0" />
+          <div className="min-w-0">
+            <p className="text-sm font-bold text-forest truncate">
+              {scan.patientId?.name || 'Patient Chart'}{' '}
+              <span className="font-mono text-sage-700">({scan.patientId?.patientId || '—'})</span>
+            </p>
+            <p className="text-xs text-text-secondary mt-0.5 break-all">
+              Study: <span className="font-mono">{scan.originalFilename}</span> · Uploaded {fmtDate(scan.createdAt)}
+            </p>
           </div>
-        }
-      />
+        </div>
 
-      <div className="flex-1 overflow-y-auto p-5 animate-fade-in space-y-4">
-        <div className="max-w-7xl mx-auto space-y-4">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="badge badge-sage">Upload: Stored in GridFS</span>
+          <span
+            className={`badge ${
+              predictionState.status === 'complete'
+                ? 'badge-green'
+                : predictionState.status === 'unavailable'
+                  ? 'badge-red'
+                  : 'badge-amber'
+            }`}
+          >
+            AI:{' '}
+            {predictionState.status === 'complete'
+              ? 'Complete'
+              : predictionState.status === 'not_configured'
+                ? 'Not Configured'
+                : predictionState.status === 'not_run'
+                  ? 'Not Run'
+                  : 'Unavailable'}
+          </span>
+          <span className={`badge ${reviewBadge.cls}`}>Review: {reviewBadge.label}</span>
+        </div>
+      </div>
 
-          {/* Top Status Banner */}
-          <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 rounded-2xl bg-white border border-warm-300 shadow-card">
-            <div className="flex items-center gap-3">
-              <Activity className="w-5 h-5 text-sage-600" />
-              <div>
-                <p className="text-xs font-bold text-forest">
-                  Patient:{' '}
-                  <span className="text-sage-700">
-                    {scan?.patientId?.name || 'K. Vijayaraghavan'} ({scan?.patientId?.patientId || 'PAT-001'})
-                  </span>
-                </p>
-                <p className="text-[11px] text-text-secondary mt-0.5">
-                  {scan?.originalFilename || 'chest_xray_pa.png'} · {fmtBytes(scan?.fileSize)} · PA Erect
-                </p>
-              </div>
-            </div>
+      {/* Main Split: Viewer + Analysis/Metadata */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        <div className="lg:col-span-7">
+          <ImageViewer scan={scan} scanId={scan._id} />
+        </div>
 
-            <div className="flex items-center gap-2">
-              <span className={`badge ${statusCfg.cls}`}>
-                {statusCfg.label}
-              </span>
-              <span className="badge badge-sage text-[10px]">
-                DenseNet-121 Layer 4
-              </span>
-            </div>
+        <div className="lg:col-span-5 card p-5 bg-white border border-warm-300 shadow-card space-y-4">
+          <div className="flex gap-1.5 p-1 rounded-xl bg-warm-100 border border-warm-200">
+            <button
+              type="button"
+              className={`flex-1 min-h-[40px] py-1.5 text-xs font-semibold rounded-lg transition-all ${
+                activeTab === 'analysis' ? 'bg-sage-600 text-white shadow-sm' : 'text-text-secondary hover:text-forest'
+              }`}
+              onClick={() => setActiveTab('analysis')}
+            >
+              AI Analysis
+            </button>
+            <button
+              type="button"
+              className={`flex-1 min-h-[40px] py-1.5 text-xs font-semibold rounded-lg transition-all ${
+                activeTab === 'metadata' ? 'bg-sage-600 text-white shadow-sm' : 'text-text-secondary hover:text-forest'
+              }`}
+              onClick={() => setActiveTab('metadata')}
+            >
+              Study Details
+            </button>
           </div>
 
-          {/* Main 2-Column Split: Image Viewer + Analysis Panel */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-
-            {/* Left 7 Cols: Medical Radiograph Viewer */}
-            <div className="lg:col-span-7 h-[600px]">
-              <ImageViewer
-                scan={scan}
-                dataUrl={sampleMatch.dataUrl}
-                predictions={predictions}
-                showHeatmap={showHeatmap}
-                setShowHeatmap={setShowHeatmap}
-                heatmapOpacity={heatmapOpacity}
-                setHeatmapOpacity={setHeatmapOpacity}
-                showBoundingBox={showBoundingBox}
-                setShowBoundingBox={setShowBoundingBox}
-                invertColors={invertColors}
-                setInvertColors={setInvertColors}
-              />
-            </div>
-
-            {/* Right 5 Cols: Tabbed Diagnostics & Insights */}
-            <div className="lg:col-span-5 card p-5 bg-white border border-warm-300 shadow-card space-y-4">
-
-              {/* Tab Selector */}
-              <div className="flex gap-1.5 p-1 rounded-xl bg-warm-100 border border-warm-200">
-                <button
-                  className={`flex-1 py-1.5 text-xs font-semibold rounded-lg transition-all ${
-                    activeTab === 'analysis'
-                      ? 'bg-sage-600 text-white shadow-sm'
-                      : 'text-text-secondary hover:text-forest'
-                  }`}
-                  onClick={() => setActiveTab('analysis')}
-                >
-                  AI Predictions
-                </button>
-                <button
-                  className={`flex-1 py-1.5 text-xs font-semibold rounded-lg transition-all ${
-                    activeTab === 'metadata'
-                      ? 'bg-sage-600 text-white shadow-sm'
-                      : 'text-text-secondary hover:text-forest'
-                  }`}
-                  onClick={() => setActiveTab('metadata')}
-                >
-                  Image Metadata
-                </button>
+          {activeTab === 'analysis' ? (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Brain className="w-4 h-4 text-sage-600" />
+                  <span className="text-sm font-bold text-forest">Model Classification Status</span>
+                </div>
+                {(isDoctor || isAdmin) && (
+                  <button
+                    type="button"
+                    disabled={predictionState.loading || predictionState.status === 'not_configured'}
+                    onClick={handleRunAnalysis}
+                    title={
+                      predictionState.status === 'not_configured'
+                        ? 'Disabled until a Python ML provider is configured by Admin/Server'
+                        : 'Run model inference'
+                    }
+                    className="btn-primary min-h-[38px] text-xs px-3 disabled:opacity-50"
+                  >
+                    {predictionState.loading ? 'Running...' : 'Run Analysis'}
+                  </button>
+                )}
               </div>
 
-              {activeTab === 'analysis' ? (
-                <AIResultsPanel
-                  scan={scan}
-                  predictions={predictions}
-                  scanId={scan?._id || 'sample-nodule'}
-                />
+              {predictionState.status === 'not_configured' && (
+                <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 space-y-2 text-xs text-amber-900">
+                  <p className="font-bold">AI Prediction Provider Not Configured</p>
+                  <p className="leading-relaxed">
+                    {predictionState.message ||
+                      'No Python ML service URL is configured. Original radiographs remain safely stored and reviewable by your physician.'}
+                  </p>
+                  <p className="text-[11px] text-amber-800 pt-1">
+                    Configured target labels when connected: {predictionState.supportedLabels.join(', ')}.
+                  </p>
+                </div>
+              )}
+
+              {predictionState.status === 'unavailable' && (
+                <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 space-y-2 text-xs text-rose-900">
+                  <p className="font-bold">AI Service Request Failed</p>
+                  <p>{predictionState.error}</p>
+                </div>
+              )}
+
+              {predictionState.status === 'not_run' && (
+                <div className="p-4 rounded-xl bg-warm-50 border border-warm-200 text-xs text-text-secondary">
+                  Inference service is connected, but analysis has not been run for this study yet.
+                </div>
+              )}
+
+              {hasRealPredictions ? (
+                <div className="space-y-3">
+                  <p className="text-xs text-text-secondary bg-warm-50 p-2.5 rounded-lg border border-warm-200">
+                    Uncalibrated model scores for {scan.prediction?.modelVersion || 'DenseNet-121'}. Scores are not calibrated clinical probabilities or confirmed diagnoses.
+                  </p>
+                  {conditions.map((c) => {
+                    const scoreNum = typeof c.confidence === 'number' ? c.confidence : null
+                    return (
+                      <div key={c.name} className="space-y-1">
+                        <div className="flex justify-between text-xs">
+                          <span className="font-medium text-forest">{c.name}</span>
+                          <span className="font-mono font-bold text-forest">
+                            {scoreNum !== null ? scoreNum.toFixed(3) : '—'}
+                          </span>
+                        </div>
+                        {scoreNum !== null && (
+                          <div className="w-full h-2 bg-warm-200 rounded-full overflow-hidden">
+                            <div
+                              className="h-full bg-sage-600 rounded-full"
+                              style={{ width: `${Math.min(100, Math.max(0, scoreNum <= 1 ? scoreNum * 100 : scoreNum))}%` }}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
               ) : (
-                <MetadataPanel
-                  scan={scan}
-                  patient={scan?.patientId}
-                />
+                <div className="space-y-2">
+                  <p className="text-xs font-semibold text-forest">Prepared Label Slots</p>
+                  <div className="grid grid-cols-2 gap-2">
+                    {predictionState.supportedLabels.map((lbl) => (
+                      <div key={lbl} className="p-2.5 rounded-lg bg-warm-50 border border-warm-200 text-xs flex justify-between">
+                        <span className="text-forest font-medium">{lbl}</span>
+                        <span className="font-mono text-text-muted">—</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {user?.role === 'patient' && (
+                <div className="p-3 rounded-xl bg-sage-50 border border-sage-200 text-xs text-forest leading-relaxed">
+                  {scan.reviewStatus === 'reviewed'
+                    ? 'Your physician has finalized and shared a diagnostic report for this study. View it in My X-rays & Reports.'
+                    : scan.visibility === 'shared_with_doctor'
+                      ? 'This radiograph is shared with your consulting physician for review.'
+                      : 'This radiograph is stored privately in your account and has not been shared with a doctor yet.'}
+                </div>
               )}
             </div>
-          </div>
-
+          ) : (
+            <div className="space-y-3 text-xs">
+              <div className="card divide-y divide-warm-200 rounded-xl overflow-hidden bg-white border border-warm-300">
+                {[
+                  { label: 'Patient Name', val: scan.patientId?.name || '—' },
+                  { label: 'Patient ID', val: scan.patientId?.patientId || '—' },
+                  { label: 'Original Filename', val: scan.originalFilename || '—' },
+                  { label: 'MIME Type', val: scan.mimeType || '—' },
+                  { label: 'File Size', val: fmtBytes(scan.fileSize) },
+                  { label: 'Visibility', val: scan.visibility === 'private' ? 'Private' : 'Shared with Doctor' },
+                  { label: 'Uploaded By', val: scan.uploadedBy?.name || '—' },
+                  { label: 'Uploaded At', val: fmtDate(scan.createdAt) },
+                ].map(({ label, val }) => (
+                  <div key={label} className="flex justify-between items-center gap-3 px-3.5 py-2.5">
+                    <span className="text-text-secondary">{label}</span>
+                    <span className="font-semibold text-forest font-mono text-right break-all">{val}</span>
+                  </div>
+                ))}
+              </div>
+              {scan.clinicalNotes && (
+                <div className="p-3.5 rounded-xl bg-warm-50 border border-warm-200 space-y-1">
+                  <p className="font-semibold text-forest">Upload Clinical Notes</p>
+                  <p className="text-text-secondary leading-relaxed">{scan.clinicalNotes}</p>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>

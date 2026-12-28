@@ -1,6 +1,35 @@
 import mongoose from 'mongoose';
 import Patient from '../models/Patient.js';
 import User from '../models/User.js';
+import Scan from '../models/Scan.js';
+import ExaminationRequest from '../models/ExaminationRequest.js';
+import Report from '../models/Report.js';
+import AuditLog from '../models/AuditLog.js';
+import {
+  getAuthorizedPatientIdsForDoctor,
+  canUserAccessPatient,
+} from '../utils/accessControl.js';
+
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Build base ownership filter for Patient queries by role.
+ */
+async function getRolePatientScope(user) {
+  if (!user) return { _id: null };
+  if (user.role === 'admin') return {};
+  if (user.role === 'patient') {
+    const profileId = user.patientProfileId?._id || user.patientProfileId;
+    return profileId ? { _id: profileId } : { _id: null };
+  }
+  if (user.role === 'doctor') {
+    const ids = await getAuthorizedPatientIdsForDoctor(user._id);
+    return { _id: { $in: ids } };
+  }
+  return { _id: null };
+}
 
 /**
  * Generate sequential patient ID (e.g. PAT-1001, PAT-1002...)
@@ -28,35 +57,36 @@ async function generateNextPatientId() {
 export async function listPatients(req, res, next) {
   try {
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
-    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 10));
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
     const skip = (page - 1) * limit;
 
     const { search, q, status, gender, sortBy = '-createdAt' } = req.query;
     const searchQuery = (search || q || '').trim();
 
-    const filter = {};
+    const scopeFilter = await getRolePatientScope(req.user);
+    const conditions = [scopeFilter];
 
-    // Filter by clinical status
     if (status && status !== 'All') {
-      filter.status = status;
+      conditions.push({ status });
     }
-
-    // Filter by gender
     if (gender && gender !== 'All') {
-      filter.gender = gender;
+      conditions.push({ gender });
     }
-
-    // Real database-backed search
     if (searchQuery) {
-      filter.$or = [
-        { name: { $regex: searchQuery, $options: 'i' } },
-        { patientId: { $regex: searchQuery, $options: 'i' } },
-        { symptoms: { $regex: searchQuery, $options: 'i' } },
-        { medicalHistory: { $regex: searchQuery, $options: 'i' } },
-      ];
+      const safeRegex = { $regex: escapeRegex(searchQuery), $options: 'i' };
+      conditions.push({
+        $or: [
+          { name: safeRegex },
+          { patientId: safeRegex },
+          { symptoms: safeRegex },
+          { medicalHistory: safeRegex },
+        ],
+      });
     }
 
-    const [patients, total] = await Promise.all([
+    const filter = conditions.length > 1 ? { $and: conditions } : conditions[0];
+
+    const [rawPatients, total] = await Promise.all([
       Patient.find(filter)
         .populate('assignedDoctor', 'name email department')
         .sort(sortBy)
@@ -65,6 +95,85 @@ export async function listPatients(req, res, next) {
         .lean(),
       Patient.countDocuments(filter),
     ]);
+
+    // Enrich with real lastScan, real scanCount, and pending tasks for clinical chart summaries
+    let patients = rawPatients;
+    if (rawPatients.length > 0) {
+      const patientObjectIds = rawPatients.map((p) => p._id);
+      const scanVisibilityMatch =
+        req.user.role === 'doctor'
+          ? {
+              $or: [
+                { uploadedBy: req.user._id },
+                { sharedWithDoctor: req.user._id },
+                { visibility: { $ne: 'private' } },
+              ],
+            }
+          : {};
+
+      const [scanAgg, acceptedReqs, draftReports] = await Promise.all([
+        Scan.aggregate([
+          { $match: { patientId: { $in: patientObjectIds }, ...scanVisibilityMatch } },
+          { $sort: { createdAt: -1 } },
+          {
+            $group: {
+              _id: '$patientId',
+              count: { $sum: 1 },
+              lastScanId: { $first: '$_id' },
+              lastScanDate: { $first: '$createdAt' },
+              lastScanFilename: { $first: '$originalFilename' },
+              lastScanStatus: { $first: '$status' },
+            },
+          },
+        ]),
+        ExaminationRequest.aggregate([
+          {
+            $match: {
+              patientProfile: { $in: patientObjectIds },
+              status: { $in: ['PENDING', 'ACCEPTED'] },
+              ...(req.user.role === 'doctor' ? { doctor: req.user._id } : {}),
+            },
+          },
+          { $group: { _id: '$patientProfile', count: { $sum: 1 } } },
+        ]),
+        Report.aggregate([
+          {
+            $match: {
+              patient: { $in: patientObjectIds },
+              status: 'DRAFT',
+              ...(req.user.role === 'doctor' ? { doctor: req.user._id } : {}),
+            },
+          },
+          { $group: { _id: '$patient', count: { $sum: 1 } } },
+        ]),
+      ]);
+
+      const scanMap = new Map(scanAgg.map((s) => [s._id.toString(), s]));
+      const reqMap = new Map(acceptedReqs.map((r) => [r._id.toString(), r.count]));
+      const draftMap = new Map(draftReports.map((d) => [d._id.toString(), d.count]));
+
+      patients = rawPatients.map((p) => {
+        const key = p._id.toString();
+        const s = scanMap.get(key);
+        const activeRequests = reqMap.get(key) || 0;
+        const draftReportsCount = draftMap.get(key) || 0;
+        return {
+          ...p,
+          realScanCount: s?.count || 0,
+          lastScan: s
+            ? {
+                _id: s.lastScanId,
+                createdAt: s.lastScanDate,
+                originalFilename: s.lastScanFilename,
+                status: s.lastScanStatus,
+              }
+            : null,
+          pendingTasks: activeRequests + draftReportsCount,
+          activeRequestsCount: activeRequests,
+          draftReportsCount,
+        };
+      });
+    }
 
     const pages = Math.ceil(total / limit) || 1;
 
@@ -92,14 +201,22 @@ export async function searchPatients(req, res, next) {
       return res.status(200).json({ success: true, results: [] });
     }
 
+    const scopeFilter = await getRolePatientScope(req.user);
+    const safeRegex = { $regex: escapeRegex(query), $options: 'i' };
+
     const results = await Patient.find({
-      $or: [
-        { name: { $regex: query, $options: 'i' } },
-        { patientId: { $regex: query, $options: 'i' } },
-        { symptoms: { $regex: query, $options: 'i' } },
+      $and: [
+        scopeFilter,
+        {
+          $or: [
+            { name: safeRegex },
+            { patientId: safeRegex },
+            { symptoms: safeRegex },
+          ],
+        },
       ],
     })
-      .select('patientId name age gender status symptoms scanCount')
+      .select('patientId name age gender status symptoms scanCount contact.email')
       .limit(10)
       .lean();
 
@@ -140,6 +257,13 @@ export async function getPatientById(req, res, next) {
     if (!patient) {
       const error = new Error(`Patient record not found for ID: ${id}`);
       error.statusCode = 404;
+      return next(error);
+    }
+
+    const allowed = await canUserAccessPatient(req.user, patient);
+    if (!allowed) {
+      const error = new Error('Access denied. You are not authorized to view this patient chart.');
+      error.statusCode = 403;
       return next(error);
     }
 
@@ -220,9 +344,25 @@ export async function createPatient(req, res, next) {
       medicalHistory: parsedHistory,
       smokingStatus: smokingStatus || 'Never',
       status: status || 'Outpatient',
-      assignedDoctor: assignedDoctor || (req.user ? req.user._id : null),
+      assignedDoctor:
+        req.user?.role === 'admin' && assignedDoctor
+          ? assignedDoctor
+          : req.user?.role === 'doctor'
+            ? req.user._id
+            : assignedDoctor || null,
       notes: notes || '',
     });
+
+    await AuditLog.create({
+      actor: req.user._id,
+      actorName: req.user.name,
+      actorRole: req.user.role,
+      action: 'PATIENT_CREATED',
+      category: 'PATIENT',
+      targetModel: 'Patient',
+      targetId: patient._id,
+      details: { patientId: patient.patientId },
+    }).catch(() => {});
 
     const populatedPatient = await Patient.findById(patient._id).populate(
       'assignedDoctor',
@@ -258,6 +398,13 @@ export async function updatePatient(req, res, next) {
       return next(error);
     }
 
+    const allowed = await canUserAccessPatient(req.user, patient);
+    if (!allowed) {
+      const error = new Error('Access denied. You are not authorized to update this patient chart.');
+      error.statusCode = 403;
+      return next(error);
+    }
+
     const {
       name,
       age,
@@ -277,7 +424,10 @@ export async function updatePatient(req, res, next) {
     if (contact !== undefined) patient.contact = { ...patient.contact, ...contact };
     if (smokingStatus !== undefined) patient.smokingStatus = smokingStatus;
     if (status !== undefined) patient.status = status;
-    if (assignedDoctor !== undefined) patient.assignedDoctor = assignedDoctor;
+    // Prevent doctors from silently transferring a patient to/from another doctor
+    if (assignedDoctor !== undefined && req.user.role === 'admin') {
+      patient.assignedDoctor = assignedDoctor;
+    }
     if (notes !== undefined) patient.notes = notes;
 
     if (symptoms !== undefined) {
@@ -321,12 +471,32 @@ export async function deletePatient(req, res, next) {
       ? { _id: id }
       : { patientId: id.toUpperCase() };
 
-    const patient = await Patient.findOneAndDelete(query);
+    const patient = await Patient.findOne(query);
     if (!patient) {
       const error = new Error(`Patient record not found for ID: ${id}`);
       error.statusCode = 404;
       return next(error);
     }
+
+    const allowed = await canUserAccessPatient(req.user, patient);
+    if (!allowed) {
+      const error = new Error('Access denied. You are not authorized to delete this patient chart.');
+      error.statusCode = 403;
+      return next(error);
+    }
+
+    await Patient.findByIdAndDelete(patient._id);
+
+    await AuditLog.create({
+      actor: req.user._id,
+      actorName: req.user.name,
+      actorRole: req.user.role,
+      action: 'PATIENT_DELETED',
+      category: 'PATIENT',
+      targetModel: 'Patient',
+      targetId: patient._id,
+      details: { patientId: patient.patientId },
+    }).catch(() => {});
 
     res.status(200).json({
       success: true,
@@ -362,7 +532,7 @@ export async function ensureDefaultPatients() {
           status: 'Outpatient',
           assignedDoctor: doctorId,
           notes: 'Referral for PA chest radiograph to rule out chronic bronchitis vs pneumonia.',
-          scanCount: 1,
+          scanCount: 0,
         },
         {
           patientId: 'PAT-1002',
@@ -376,7 +546,7 @@ export async function ensureDefaultPatients() {
           status: 'Admitted',
           assignedDoctor: doctorId,
           notes: 'High clinical suspicion for pulmonary tuberculosis; sputum AFB and urgent chest X-ray required.',
-          scanCount: 1,
+          scanCount: 0,
         },
         {
           patientId: 'PAT-1003',
@@ -390,7 +560,7 @@ export async function ensureDefaultPatients() {
           status: 'Critical',
           assignedDoctor: doctorId,
           notes: 'Emergency admission. Suspected spontaneous pneumothorax or acute pleural effusion.',
-          scanCount: 2,
+          scanCount: 0,
         },
         {
           patientId: 'PAT-1004',
@@ -404,7 +574,7 @@ export async function ensureDefaultPatients() {
           status: 'Outpatient',
           assignedDoctor: doctorId,
           notes: 'Post-viral pulmonary assessment; bilateral ground-glass opacity screening.',
-          scanCount: 1,
+          scanCount: 0,
         },
         {
           patientId: 'PAT-1005',
@@ -418,7 +588,7 @@ export async function ensureDefaultPatients() {
           status: 'Discharged',
           assignedDoctor: doctorId,
           notes: 'Post-discharge follow-up for hyperinflation and bullous lung monitoring.',
-          scanCount: 1,
+          scanCount: 0,
         },
       ];
 

@@ -60,6 +60,12 @@ const patientSchema = new mongoose.Schema(
       ref: 'User',
       default: null,
     },
+    userId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true,
+    },
     notes: {
       type: String,
       trim: true,

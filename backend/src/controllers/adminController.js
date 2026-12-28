@@ -4,6 +4,10 @@ import Scan from '../models/Scan.js';
 import ExaminationRequest from '../models/ExaminationRequest.js';
 import AuditLog from '../models/AuditLog.js';
 import Report from '../models/Report.js';
+import AppSettings from '../models/AppSettings.js';
+import { getProviderConfiguration } from '../services/aiClient.js';
+import { auditPatientIdentityLinks, ensureLinkedPatientProfile } from '../utils/patientIdentity.js';
+import { isValidObjectId } from '../utils/accessControl.js';
 
 /**
  * GET /api/v1/admin/dashboard
@@ -143,6 +147,9 @@ export async function createDoctor(req, res, next) {
  */
 export async function updateDoctor(req, res, next) {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid doctor ID format.' });
+    }
     const { name, email, department, licenseNumber, specialization, isActive } = req.body;
 
     const doctor = await User.findOne({ _id: req.params.id, role: 'doctor' });
@@ -185,6 +192,9 @@ export async function updateDoctor(req, res, next) {
  */
 export async function toggleDoctorStatus(req, res, next) {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid doctor ID format.' });
+    }
     const doctor = await User.findOne({ _id: req.params.id, role: 'doctor' });
     if (!doctor) {
       return res.status(404).json({ success: false, message: 'Doctor not found.' });
@@ -282,6 +292,190 @@ export async function listAuditLogs(req, res, next) {
       total,
       page: parseInt(page, 10),
       pages: Math.ceil(total / parseInt(limit, 10)),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * GET /api/v1/admin/settings
+ * Returns persisted clinical settings plus read-only server configuration.
+ */
+export async function getAdminSettings(req, res, next) {
+  try {
+    let settings = await AppSettings.findOne({ key: 'global' }).lean();
+    if (!settings) {
+      const created = await AppSettings.create({ key: 'global' });
+      settings = created.toJSON();
+    }
+
+    const aiStatus = getProviderConfiguration();
+    return res.json({
+      success: true,
+      settings: {
+        facilityName: settings.facilityName,
+        departmentName: settings.departmentName,
+        allowPatientSelfRegistration: settings.allowPatientSelfRegistration,
+        requirePhysicianApprovalForReports: settings.requirePhysicianApprovalForReports,
+        updatedAt: settings.updatedAt,
+      },
+      readOnlySystemInfo: {
+        maxScanFileSizeMb: 20,
+        gridfsBucket: 'xrays',
+        densenetConfigured: aiStatus.densenetConfigured,
+        gradcamConfigured: aiStatus.gradcamConfigured,
+        vqaConfigured: aiStatus.vqaConfigured,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * PUT /api/v1/admin/settings
+ * Validates and persists supported administrative settings to MongoDB.
+ */
+export async function updateAdminSettings(req, res, next) {
+  try {
+    const {
+      facilityName,
+      departmentName,
+      allowPatientSelfRegistration,
+      requirePhysicianApprovalForReports,
+    } = req.body;
+
+    if (facilityName !== undefined && (!facilityName.trim() || facilityName.trim().length > 120)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Facility name must be between 1 and 120 characters.',
+      });
+    }
+    if (departmentName !== undefined && (!departmentName.trim() || departmentName.trim().length > 160)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Department name must be between 1 and 160 characters.',
+      });
+    }
+
+    const update = { updatedBy: req.user._id };
+    if (facilityName !== undefined) update.facilityName = facilityName.trim();
+    if (departmentName !== undefined) update.departmentName = departmentName.trim();
+    if (allowPatientSelfRegistration !== undefined) {
+      update.allowPatientSelfRegistration = Boolean(allowPatientSelfRegistration);
+    }
+    if (requirePhysicianApprovalForReports !== undefined) {
+      update.requirePhysicianApprovalForReports = Boolean(requirePhysicianApprovalForReports);
+    }
+
+    const settings = await AppSettings.findOneAndUpdate(
+      { key: 'global' },
+      { $set: update },
+      { new: true, upsert: true, runValidators: true }
+    ).lean();
+
+    await AuditLog.create({
+      actor: req.user._id,
+      actorName: req.user.name,
+      actorRole: req.user.role,
+      action: 'ADMIN_SETTINGS_UPDATED',
+      category: 'SYSTEM',
+      targetModel: 'AppSettings',
+      targetId: settings._id,
+      details: update,
+    });
+
+    return res.json({
+      success: true,
+      message: 'Settings persisted successfully.',
+      settings: {
+        facilityName: settings.facilityName,
+        departmentName: settings.departmentName,
+        allowPatientSelfRegistration: settings.allowPatientSelfRegistration,
+        requirePhysicianApprovalForReports: settings.requirePhysicianApprovalForReports,
+        updatedAt: settings.updatedAt,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * GET /api/v1/admin/identity-audit
+ * Dry-run report of orphaned patient users, broken profile links, and ambiguous email matches.
+ */
+export async function getIdentityAudit(req, res, next) {
+  try {
+    const report = await auditPatientIdentityLinks();
+    return res.json({ success: true, dryRun: true, ...report });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * POST /api/v1/admin/identity-audit/repair
+ * Explicit verified repair for a single patient user (never silently merges charts).
+ */
+export async function repairIdentityLink(req, res, next) {
+  try {
+    const { userId, targetPatientId, createNewProfile } = req.body;
+    if (!userId || !isValidObjectId(userId)) {
+      return res.status(400).json({ success: false, message: 'A valid userId is required.' });
+    }
+
+    const user = await User.findById(userId);
+    if (!user || user.role !== 'patient') {
+      return res.status(404).json({ success: false, message: 'Patient user not found.' });
+    }
+
+    let linkedProfile = null;
+
+    if (targetPatientId) {
+      if (!isValidObjectId(targetPatientId)) {
+        return res.status(400).json({ success: false, message: 'Invalid targetPatientId.' });
+      }
+      const patientDoc = await Patient.findById(targetPatientId);
+      if (!patientDoc) {
+        return res.status(404).json({ success: false, message: 'Target Patient chart not found.' });
+      }
+      if (patientDoc.userId && patientDoc.userId.toString() !== user._id.toString()) {
+        return res.status(409).json({
+          success: false,
+          message: 'Target Patient chart is already linked to a different user.',
+        });
+      }
+      patientDoc.userId = user._id;
+      await patientDoc.save();
+      user.patientProfileId = patientDoc._id;
+      await user.save();
+      linkedProfile = patientDoc;
+    } else if (createNewProfile) {
+      linkedProfile = await ensureLinkedPatientProfile(user);
+    } else {
+      return res.status(400).json({
+        success: false,
+        message: 'Specify either an explicit verified targetPatientId or createNewProfile: true.',
+      });
+    }
+
+    await AuditLog.create({
+      actor: req.user._id,
+      actorName: req.user.name,
+      actorRole: req.user.role,
+      action: 'PATIENT_IDENTITY_REPAIRED',
+      category: 'USER',
+      targetModel: 'User',
+      targetId: user._id,
+      details: { patientProfileId: linkedProfile._id, mode: targetPatientId ? 'explicit_link' : 'new_profile' },
+    });
+
+    return res.json({
+      success: true,
+      user: user.toJSON(),
+      patientProfile: linkedProfile,
     });
   } catch (err) {
     next(err);
