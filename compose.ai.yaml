@@ -1,0 +1,22 @@
+services:
+  ai-service:
+    build: ./ai-service
+    networks: [lung_network]
+    volumes:
+      - ./ai-service/models:/app/models:ro
+    environment:
+      AI_CPU_THREADS: "2"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=5)"]
+      interval: 15s
+      timeout: 8s
+      retries: 5
+      start_period: 45s
+  backend:
+    environment:
+      DENSENET_SERVICE_URL: http://ai-service:8001/predict
+      GRADCAM_SERVICE_URL: http://ai-service:8001/gradcam
+      AI_SERVICE_TIMEOUT_MS: "30000"
+    depends_on:
+      ai-service:
+        condition: service_started
