@@ -161,11 +161,18 @@ export async function createReport(req, res, next) {
  */
 export async function listReports(req, res, next) {
   try {
-    const { page = 1, limit = 20, status, patientId } = req.query;
+    const { page = 1, limit = 20, status, patientId, scanId } = req.query;
     const parsedPage = Math.max(1, parseInt(page, 10) || 1);
     const parsedLimit = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
     const skip = (parsedPage - 1) * parsedLimit;
     const filter = {};
+
+    if (scanId) {
+      if (!isValidObjectId(scanId)) {
+        return res.status(400).json({ success: false, message: 'Invalid scanId filter.' });
+      }
+      filter.scan = scanId;
+    }
 
     if (req.user.role === 'doctor') {
       filter.doctor = req.user._id;

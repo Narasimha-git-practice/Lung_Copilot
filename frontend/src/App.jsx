@@ -49,6 +49,7 @@ import FindDoctors from './pages/patient/FindDoctors'
 import MyExaminationRequests from './pages/patient/MyExaminationRequests'
 import PatientUploadXray from './pages/patient/PatientUploadXray'
 import MyXrayResults from './pages/patient/MyXrayResults'
+import PatientScanDetail from './pages/patient/PatientScanDetail'
 import MyMedicalRecords from './pages/patient/MyMedicalRecords'
 import AIChatAssistant from './pages/patient/AIChatAssistant'
 import ChatHistory from './pages/patient/ChatHistory'
@@ -207,7 +208,7 @@ function App() {
             <Route path="my-requests" element={<MyExaminationRequests />} />
             <Route path="upload-xray" element={<PatientUploadXray />} />
             <Route path="my-results" element={<MyXrayResults />} />
-            <Route path="scans/:id" element={<ScanAnalysis />} />
+            <Route path="scans/:id" element={<PatientScanDetail />} />
             <Route path="my-records" element={<MyMedicalRecords />} />
             <Route path="ai-chat" element={<AIChatAssistant />} />
             <Route path="chat-history" element={<ChatHistory />} />

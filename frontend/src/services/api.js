@@ -169,6 +169,15 @@ export const patientsApi = {
   delete: (id) => api.delete(`/v1/patients/${encodeURIComponent(id)}`),
 }
 
+let alignedAiTimeoutMs = Math.max(
+  20000,
+  parseInt(import.meta.env.VITE_AI_TIMEOUT_MS || '35000', 10) || 35000
+)
+
+export function getAlignedAiTimeoutMs() {
+  return alignedAiTimeoutMs
+}
+
 export const scansApi = {
   list: (params = {}, config = {}) => api.get('/v1/scans', { params, ...config }),
   get: (id, config = {}) => api.get(`/v1/scans/${encodeURIComponent(id)}`, config),
@@ -180,9 +189,17 @@ export const scansApi = {
     }),
   delete: (id) => api.delete(`/v1/scans/${encodeURIComponent(id)}`),
   getImagePath: (id) => `/v1/scans/${encodeURIComponent(id)}/image`,
-  getHeatmapPath: (id) => `/v1/scans/${encodeURIComponent(id)}/heatmap`,
+  getHeatmapPath: (id, { targetClass, modelVersion } = {}) => {
+    const base = `/v1/scans/${encodeURIComponent(id)}/heatmap`
+    const qs = new URLSearchParams()
+    if (targetClass) qs.set('targetClass', targetClass)
+    if (modelVersion) qs.set('modelVersion', modelVersion)
+    const str = qs.toString()
+    return str ? `${base}?${str}` : base
+  },
   fetchImageBlob: (id, signal) => fetchBinaryMedia(`/v1/scans/${encodeURIComponent(id)}/image`, { signal }),
-  fetchHeatmapBlob: (id, signal) => fetchBinaryMedia(`/v1/scans/${encodeURIComponent(id)}/heatmap`, { signal }),
+  fetchHeatmapBlob: (id, { targetClass, modelVersion, signal } = {}) =>
+    fetchBinaryMedia(scansApi.getHeatmapPath(id, { targetClass, modelVersion }), { signal }),
 }
 
 export const examinationRequestsApi = {
@@ -225,15 +242,35 @@ export const adminApi = {
 }
 
 export const predictionsApi = {
-  status: () => api.get('/v1/predictions/status'),
-  run: (scanId) => api.post(`/v1/predictions/${encodeURIComponent(scanId)}`),
+  status: async (config = {}) => {
+    const res = await api.get('/v1/predictions/status', config)
+    const serverRec = res.data?.recommendedClientTimeoutMs
+    if (typeof serverRec === 'number' && Number.isFinite(serverRec) && serverRec > 0) {
+      alignedAiTimeoutMs = Math.max(serverRec, DEFAULT_CLIENT_AI_FLOOR)
+    }
+    return res
+  },
+  run: (scanId) =>
+    api.post(`/v1/predictions/${encodeURIComponent(scanId)}`, null, {
+      timeout: alignedAiTimeoutMs,
+    }),
   get: (scanId, config = {}) => api.get(`/v1/predictions/${encodeURIComponent(scanId)}`, config),
-  getGradcam: (scanId) => api.get(`/v1/predictions/${encodeURIComponent(scanId)}/gradcam`),
+  getGradcamStatus: (scanId, params = {}, config = {}) =>
+    api.get(`/v1/predictions/${encodeURIComponent(scanId)}/gradcam`, { params, ...config }),
+  generateGradcam: (scanId, data = {}) =>
+    api.post(`/v1/predictions/${encodeURIComponent(scanId)}/gradcam`, data, {
+      timeout: alignedAiTimeoutMs,
+    }),
+  getGradcam: (scanId, params = {}, config = {}) =>
+    api.get(`/v1/predictions/${encodeURIComponent(scanId)}/gradcam`, { params, ...config }),
 }
+
+const DEFAULT_CLIENT_AI_FLOOR = 20000
 
 export const vqaApi = {
   status: () => api.get('/v1/vqa/status'),
-  ask: (scanId, question) => api.post(`/v1/vqa/${encodeURIComponent(scanId)}`, { question }),
+  ask: (scanId, question) =>
+    api.post(`/v1/vqa/${encodeURIComponent(scanId)}`, { question }, { timeout: alignedAiTimeoutMs }),
   getHistory: (scanId) => api.get(`/v1/vqa/${encodeURIComponent(scanId)}`),
 }
 

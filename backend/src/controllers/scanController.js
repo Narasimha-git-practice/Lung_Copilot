@@ -16,6 +16,7 @@ import AuditLog from '../models/AuditLog.js';
 import { getGridFSBucket } from '../config/db.js';
 import { validateScanBuffer } from '../utils/fileValidation.js';
 import { ensureLinkedPatientProfile } from '../utils/patientIdentity.js';
+import { isSupportedTargetClass, SUPPORTED_CONDITIONS } from '../services/aiClient.js';
 import {
   canUserAccessPatient,
   canUserAccessScan,
@@ -423,6 +424,18 @@ export async function getScan(req, res, next) {
       .lean();
 
     const json = doc.toJSON();
+    const currentPredVersion = json.prediction?.modelVersion || null;
+    json.heatmaps = (json.heatmaps || []).map((h) => ({
+      targetClass: h.targetClass,
+      modelVersion: h.modelVersion,
+      layer: h.layer || '',
+      generatedAt: h.generatedAt,
+      isStale: Boolean(currentPredVersion && h.modelVersion && h.modelVersion !== currentPredVersion),
+      heatmapUrl: `/api/v1/scans/${doc._id}/heatmap?targetClass=${encodeURIComponent(
+        h.targetClass
+      )}&modelVersion=${encodeURIComponent(h.modelVersion)}`,
+    }));
+
     if (req.user.role === 'patient') {
       json.reviewStatus = report ? 'reviewed' : doc.visibility === 'shared_with_doctor' ? 'pending_review' : 'private';
       json.releasedReportId = report?._id || null;
@@ -502,7 +515,8 @@ export async function streamScanImage(req, res, next) {
 
 /**
  * GET /api/v1/scans/:id/heatmap
- * Streams the Grad-CAM heatmap image (when populated by configured ML service).
+ * Streams the Grad-CAM PNG heatmap from GridFS with disease/model-version resolution
+ * and strict scan ownership / anti-stale validation.
  */
 export async function streamScanHeatmap(req, res, next) {
   try {
@@ -511,6 +525,20 @@ export async function streamScanHeatmap(req, res, next) {
         error: { code: 'INVALID_SCAN_ID', message: 'Invalid scan ID format.' },
       });
     }
+
+    const targetClass = req.query?.targetClass ? String(req.query.targetClass).trim() : null;
+    if (targetClass && !isSupportedTargetClass(targetClass)) {
+      return res.status(400).json({
+        error: {
+          code: 'INVALID_TARGET_CLASS',
+          message: `Invalid targetClass "${targetClass}". Must be one of: ${SUPPORTED_CONDITIONS.join(', ')}.`,
+        },
+      });
+    }
+
+    const requestedModelVersion = req.query?.modelVersion
+      ? String(req.query.modelVersion).trim()
+      : null;
 
     const scan = await Scan.findById(req.params.id).lean();
     if (!scan) {
@@ -522,23 +550,95 @@ export async function streamScanHeatmap(req, res, next) {
       return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Access denied.' } });
     }
 
-    if (!scan.heatmapFileId) {
-      return res.status(404).json({
-        error: { code: 'NO_HEATMAP', message: 'No Grad-CAM heatmap available for this study.' },
-      });
-    }
-
     const bucket = getGridFSBucket();
     if (!bucket) {
       return res.status(503).json({ error: { code: 'GRIDFS_UNAVAILABLE', message: 'GridFS not available.' } });
     }
 
-    res.set({
+    let selectedEntry = null;
+    let targetFileId = null;
+    const heatmaps = Array.isArray(scan.heatmaps) ? scan.heatmaps : [];
+    const currentPredVersion = scan.prediction?.modelVersion || null;
+
+    if (targetClass) {
+      const byClass = heatmaps.filter((h) => h.targetClass === targetClass);
+      if (byClass.length === 0) {
+        return res.status(404).json({
+          error: {
+            code: 'NO_HEATMAP',
+            message: `No Grad-CAM heatmap available for "${targetClass}".`,
+          },
+        });
+      }
+
+      if (requestedModelVersion) {
+        selectedEntry = byClass.find((h) => h.modelVersion === requestedModelVersion) || null;
+      } else if (currentPredVersion) {
+        selectedEntry = byClass.find((h) => h.modelVersion === currentPredVersion) || null;
+        if (!selectedEntry) {
+          return res.status(409).json({
+            error: {
+              code: 'STALE_HEATMAP',
+              message: `Stored "${targetClass}" heatmap does not match current prediction model (${currentPredVersion}). Re-generate Grad-CAM.`,
+            },
+          });
+        }
+      } else {
+        selectedEntry = [...byClass].sort(
+          (a, b) => new Date(b.generatedAt || 0).getTime() - new Date(a.generatedAt || 0).getTime()
+        )[0];
+      }
+
+      targetFileId = selectedEntry?.fileId || null;
+    } else if (heatmaps.length > 0) {
+      if (requestedModelVersion) {
+        selectedEntry = heatmaps.find((h) => h.modelVersion === requestedModelVersion) || null;
+      } else if (currentPredVersion) {
+        selectedEntry =
+          heatmaps.find(
+            (h) =>
+              h.modelVersion === currentPredVersion &&
+              (!scan.heatmapFileId || String(h.fileId) === String(scan.heatmapFileId))
+          ) || heatmaps.find((h) => h.modelVersion === currentPredVersion) || null;
+      } else {
+        selectedEntry =
+          heatmaps.find((h) => scan.heatmapFileId && String(h.fileId) === String(scan.heatmapFileId)) ||
+          heatmaps[heatmaps.length - 1];
+      }
+      targetFileId = selectedEntry?.fileId || scan.heatmapFileId || null;
+    } else {
+      targetFileId = scan.heatmapFileId || null;
+    }
+
+    if (!targetFileId) {
+      return res.status(404).json({
+        error: { code: 'NO_HEATMAP', message: 'No Grad-CAM heatmap available for this study.' },
+      });
+    }
+
+    // Verify GridFS file exists and belongs strictly to this scan (prevents cross-scan associations)
+    const files = await bucket.find({ _id: targetFileId }).limit(1).toArray();
+    if (!files || files.length === 0) {
+      return res.status(404).json({ error: { code: 'FILE_NOT_FOUND', message: 'Heatmap file not found.' } });
+    }
+    const metaScanId = files[0].metadata?.scanId;
+    if (metaScanId && String(metaScanId) !== String(scan._id)) {
+      return res.status(409).json({
+        error: { code: 'HEATMAP_SCAN_MISMATCH', message: 'Heatmap binary does not match this scan.' },
+      });
+    }
+
+    const headers = {
       'Content-Type': 'image/png',
       'Cache-Control': 'private, no-store',
       'X-Content-Type-Options': 'nosniff',
-    });
-    const downloadStream = bucket.openDownloadStream(scan.heatmapFileId);
+    };
+    if (selectedEntry?.targetClass) headers['X-Target-Class'] = selectedEntry.targetClass;
+    if (selectedEntry?.modelVersion) headers['X-Model-Version'] = selectedEntry.modelVersion;
+    if (selectedEntry?.layer) headers['X-Gradcam-Layer'] = selectedEntry.layer;
+    res.set(headers);
+
+    const downloadStream = bucket.openDownloadStream(targetFileId);
     downloadStream.on('error', () => {
       if (!res.headersSent) res.status(404).json({ error: { code: 'FILE_NOT_FOUND', message: 'Heatmap file not found.' } });
     });
@@ -593,19 +693,26 @@ export async function deleteScan(req, res, next) {
 
     const bucket = getGridFSBucket();
 
-    if (bucket && scan.fileId) {
-      try {
-        await bucket.delete(scan.fileId);
-      } catch {
-        // Ignore if already absent
+    const fileIdsToDelete = new Set();
+    if (scan.fileId) fileIdsToDelete.add(String(scan.fileId));
+    if (scan.heatmapFileId) fileIdsToDelete.add(String(scan.heatmapFileId));
+    if (Array.isArray(scan.heatmaps)) {
+      for (const h of scan.heatmaps) {
+        if (h?.fileId) fileIdsToDelete.add(String(h.fileId));
       }
     }
 
-    if (bucket && scan.heatmapFileId) {
-      try {
-        await bucket.delete(scan.heatmapFileId);
-      } catch {
-        // Ignore
+    if (bucket) {
+      for (const rawId of fileIdsToDelete) {
+        const oid = [scan.fileId, scan.heatmapFileId, ...(scan.heatmaps || []).map((h) => h?.fileId)]
+          .find((candidate) => candidate && String(candidate) === rawId);
+        if (oid) {
+          try {
+            await bucket.delete(oid);
+          } catch {
+            // Ignore if already absent
+          }
+        }
       }
     }
 

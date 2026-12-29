@@ -20,11 +20,41 @@ const ScanSchema = new mongoose.Schema(
       required: true,
     },
 
-    // GridFS file ID for Grad-CAM heatmap (populated by Stage 5 ML service)
+    // GridFS file ID for Grad-CAM heatmap (backward-compatible primary pointer)
     heatmapFileId: {
       type: mongoose.Schema.Types.ObjectId,
       default: null,
     },
+
+    // Disease-specific & model-versioned Grad-CAM heatmaps stored in GridFS
+    heatmaps: [
+      {
+        _id: false,
+        targetClass: {
+          type: String,
+          enum: ['Infiltration', 'Effusion', 'Atelectasis', 'Nodule'],
+          required: true,
+        },
+        fileId: {
+          type: mongoose.Schema.Types.ObjectId,
+          required: true,
+        },
+        modelVersion: {
+          type: String,
+          required: true,
+          trim: true,
+        },
+        layer: {
+          type: String,
+          default: '',
+          trim: true,
+        },
+        generatedAt: {
+          type: Date,
+          default: Date.now,
+        },
+      },
+    ],
 
     // Original filename as uploaded
     originalFilename: {
@@ -93,18 +123,65 @@ const ScanSchema = new mongoose.Schema(
       default: 'shared_with_doctor',
     },
 
-    // ML prediction results from external Colab/API (Stage 5)
+    // ML classification status (kept strictly separate from upload status and doctor review status)
+    inferenceStatus: {
+      type: String,
+      enum: ['not_run', 'processing', 'complete', 'failed', 'unavailable'],
+      default: 'not_run',
+      index: true,
+    },
+    inferenceError: {
+      type: String,
+      default: '',
+    },
+    lastInferenceAttemptAt: {
+      type: Date,
+      default: null,
+    },
+
+    // Grad-CAM heatmap generation status
+    gradcamStatus: {
+      type: String,
+      enum: ['not_run', 'processing', 'complete', 'failed', 'unavailable'],
+      default: 'not_run',
+    },
+    gradcamError: {
+      type: String,
+      default: '',
+    },
+
+    // Validated ML prediction results from external Python HTTP service
     prediction: {
       conditions: [
         {
-          name: String,
-          confidence: Number,
+          _id: false,
+          name: {
+            type: String,
+            enum: ['Infiltration', 'Effusion', 'Atelectasis', 'Nodule'],
+            required: true,
+          },
+          confidence: {
+            type: Number,
+            min: 0,
+            max: 1,
+            required: true,
+          },
+          threshold: {
+            type: Number,
+            min: 0,
+            max: 1,
+            required: true,
+          },
+          predictedPositive: {
+            type: Boolean,
+            required: true,
+          },
         },
       ],
       overallConfidence: { type: Number, default: null },
       modelVersion: { type: String, default: null },
       processedAt: { type: Date, default: null },
-      provider: { type: String, default: null }, // e.g., 'colab-ngrok'
+      provider: { type: String, default: null },
     },
   },
   {
@@ -114,14 +191,26 @@ const ScanSchema = new mongoose.Schema(
   }
 );
 
+// Virtual: upload storage state
+ScanSchema.virtual('uploadStatus').get(function () {
+  return this.fileId ? 'stored' : 'missing';
+});
+
 // Virtual: image URL (relative path frontend can use)
 ScanSchema.virtual('imageUrl').get(function () {
   return `/api/v1/scans/${this._id}/image`;
 });
 
-// Virtual: heatmap URL (available after Stage 5 ML processing)
+// Virtual: heatmap URL (backward compatible + disease-aware fallback)
 ScanSchema.virtual('heatmapUrl').get(function () {
-  return this.heatmapFileId ? `/api/v1/scans/${this._id}/heatmap` : null;
+  if (this.heatmapFileId) {
+    return `/api/v1/scans/${this._id}/heatmap`;
+  }
+  if (Array.isArray(this.heatmaps) && this.heatmaps.length > 0) {
+    const latest = this.heatmaps[this.heatmaps.length - 1];
+    return `/api/v1/scans/${this._id}/heatmap?targetClass=${encodeURIComponent(latest.targetClass)}&modelVersion=${encodeURIComponent(latest.modelVersion)}`;
+  }
+  return null;
 });
 
 // Indexes for common query patterns

@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import {
   FileImage, Eye, FileText, RefreshCw, AlertCircle, Upload,
 } from 'lucide-react'
-import { scansApi, reportsApi } from '../../services/api'
+import { scansApi, reportsApi, predictionsApi, getApiErrorMessage } from '../../services/api'
 import { usePageHeader } from '../../components/common/PageHeaderContext'
 import AuthenticatedScanThumb from '../../components/common/AuthenticatedScanThumb'
 import AccessibleModal from '../../components/common/AccessibleModal'
@@ -20,6 +20,7 @@ export default function MyXrayResults() {
 
   const [scans, setScans] = useState([])
   const [reports, setReports] = useState([])
+  const [aiConfigured, setAiConfigured] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [selectedReport, setSelectedReport] = useState(null)
@@ -28,18 +29,22 @@ export default function MyXrayResults() {
     setLoading(true)
     setError('')
     try {
-      const [scansRes, reportsRes] = await Promise.all([
+      const [scansRes, reportsRes, statusRes] = await Promise.all([
         scansApi.list({ limit: 50 }, { signal }),
         reportsApi.list({ limit: 50 }, { signal }),
+        predictionsApi.status({ signal }).catch(() => null),
       ])
       if (signal?.aborted) return
       setScans(scansRes.data?.scans || [])
       setReports(reportsRes.data?.reports || [])
+      if (statusRes?.data) {
+        setAiConfigured(Boolean(statusRes.data.densenetConfigured))
+      }
     } catch (err) {
       if (err.name === 'CanceledError' || err.code === 'ERR_CANCELED') return
       setScans([])
       setReports([])
-      setError(err.response?.data?.message || 'Unable to load your X-rays and diagnostic reports.')
+      setError(getApiErrorMessage(err, 'Unable to load your X-rays and diagnostic reports.'))
     } finally {
       if (!signal?.aborted) setLoading(false)
     }
@@ -173,7 +178,15 @@ export default function MyXrayResults() {
                     </div>
                     <p className="text-xs text-text-secondary">
                       Uploaded {new Date(scan.createdAt).toLocaleDateString()} · Preliminary AI:{' '}
-                      {scan.prediction?.processedAt ? 'Available' : 'Not Configured'}
+                      {scan.prediction?.processedAt
+                        ? 'Complete'
+                        : scan.inferenceStatus === 'failed'
+                          ? 'Failed'
+                          : scan.inferenceStatus === 'unavailable'
+                            ? 'Unavailable'
+                            : aiConfigured === true
+                              ? 'Not Run'
+                              : 'Not Configured'}
                     </p>
                     <div className="pt-2">
                       <Link

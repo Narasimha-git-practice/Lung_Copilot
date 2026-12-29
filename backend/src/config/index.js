@@ -66,6 +66,7 @@ const config = {
     gradcamUrl: process.env.GRADCAM_SERVICE_URL || '',
     vqaUrl: process.env.VQA_SERVICE_URL || '',
     timeoutMs: parseInt(process.env.AI_SERVICE_TIMEOUT_MS || '15000', 10),
+    retries: parseInt(process.env.AI_SERVICE_RETRIES || '1', 10),
   },
   isDemoAuthEnabled: process.env.NODE_ENV !== 'production' && process.env.ENABLE_DEMO_SEED === 'true',
 };

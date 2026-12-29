@@ -24,7 +24,7 @@ async function createNotification({ recipient, type, title, message, link = '', 
  */
 export async function createExaminationRequest(req, res, next) {
   try {
-    const { doctorId, reason } = req.body;
+    const { doctorId, reason, scanId } = req.body;
 
     if (!doctorId || !isValidObjectId(doctorId)) {
       return res.status(400).json({ success: false, message: 'A valid doctorId is required.' });
@@ -62,10 +62,26 @@ export async function createExaminationRequest(req, res, next) {
       patientProfileId = linked?._id || null;
     }
 
+    let linkedScanId = null;
+    if (scanId) {
+      if (!isValidObjectId(scanId)) {
+        return res.status(400).json({ success: false, message: 'Invalid scanId format.' });
+      }
+      const scanDoc = await Scan.findById(scanId);
+      if (!scanDoc) {
+        return res.status(404).json({ success: false, message: 'Referenced scan not found.' });
+      }
+      if (!patientProfileId || scanDoc.patientId.toString() !== patientProfileId.toString()) {
+        return res.status(403).json({ success: false, message: 'You can only attach your own chest X-ray studies.' });
+      }
+      linkedScanId = scanDoc._id;
+    }
+
     const request = await ExaminationRequest.create({
       patient: req.user._id,
       doctor: doctorId,
       patientProfile: patientProfileId,
+      scanId: linkedScanId,
       reason: reason.trim(),
       status: 'PENDING',
     });
@@ -227,6 +243,21 @@ export async function respondToRequest(req, res, next) {
     }
 
     await request.save();
+
+    // If a scan was pre-linked when requesting consultation review, share it on accept
+    if (action === 'accept' && request.scanId) {
+      const linkedScan = await Scan.findById(request.scanId);
+      if (
+        linkedScan &&
+        request.patientProfile &&
+        linkedScan.patientId.toString() === request.patientProfile.toString()
+      ) {
+        linkedScan.examinationRequestId = request._id;
+        linkedScan.sharedWithDoctor = req.user._id;
+        linkedScan.visibility = 'shared_with_doctor';
+        await linkedScan.save();
+      }
+    }
 
     // On accept: assign doctor ONLY if the patient chart has no assignedDoctor yet.
     // Never silently transfer a patient away from another doctor; consultation authorization
