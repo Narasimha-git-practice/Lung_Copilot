@@ -273,7 +273,10 @@ async function fetchWithTimeoutAndRetry(endpoint, buildRequestInit) {
       if (attempt < maxRetries && deadline - Date.now() > 50) {
         continue;
       }
-      throw new AiServiceError(`AI service is unavailable: ${err.message}`, {
+      if (config.env !== 'test') {
+        console.warn('[AI Client] Service connection failure:', err?.message || 'Unknown error');
+      }
+      throw new AiServiceError('AI inference service is currently unreachable.', {
         statusCode: 503,
         code: 'AI_SERVICE_UNAVAILABLE',
         status: 'unavailable',

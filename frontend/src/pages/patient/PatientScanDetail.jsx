@@ -10,6 +10,7 @@ import {
   predictionsApi,
   reportsApi,
   examinationRequestsApi,
+  classifyClinicalAiError,
   getApiErrorMessage,
 } from '../../services/api'
 import { usePageHeader } from '../../components/common/PageHeaderContext'
@@ -59,6 +60,7 @@ export default function PatientScanDetail() {
     supportedLabels: SUPPORTED_DISEASES,
     message: '',
     error: '',
+    errorCategory: '',
   })
 
   const [gradcamConfigured, setGradcamConfigured] = useState(false)
@@ -113,13 +115,18 @@ export default function PatientScanDetail() {
         }
 
         if (predRes?._err) {
+          const classified = classifyClinicalAiError(
+            predRes._err,
+            'Unable to reach prediction service.'
+          )
           setPredictionState({
             loading: false,
-            status: 'unavailable',
+            status: classified.category === 'request_validation' ? 'not_run' : 'unavailable',
             data: scanDoc.prediction?.processedAt ? scanDoc.prediction : null,
             supportedLabels: SUPPORTED_DISEASES,
             message: '',
-            error: getApiErrorMessage(predRes._err, 'Unable to reach prediction service.'),
+            error: classified.message,
+            errorCategory: classified.category,
           })
         } else {
           setPredictionState({
@@ -129,6 +136,7 @@ export default function PatientScanDetail() {
             supportedLabels: predRes.data?.supportedLabels || SUPPORTED_DISEASES,
             message: predRes.data?.message || '',
             error: predRes.data?.lastInferenceError || '',
+            errorCategory: predRes.data?.errorCategory || '',
           })
           if (typeof predRes.data?.gradcamConfigured === 'boolean') {
             setGradcamConfigured(predRes.data.gradcamConfigured)
@@ -171,7 +179,7 @@ export default function PatientScanDetail() {
   }, [scanId, loadStudy])
 
   const handleRunAnalysis = async () => {
-    setPredictionState((prev) => ({ ...prev, loading: true, error: '' }))
+    setPredictionState((prev) => ({ ...prev, loading: true, error: '', errorCategory: '' }))
     try {
       const res = await predictionsApi.run(scan._id)
       const nextStatus = res.data?.status || 'not_configured'
@@ -182,6 +190,7 @@ export default function PatientScanDetail() {
         supportedLabels: res.data?.supportedLabels || SUPPORTED_DISEASES,
         message: res.data?.message || '',
         error: '',
+        errorCategory: '',
       })
       if (nextStatus === 'complete') {
         loadStudy()
@@ -189,12 +198,21 @@ export default function PatientScanDetail() {
     } catch (err) {
       const data = err.response?.data
       const preserved = data?.preservedPreviousPrediction ? data?.prediction : null
+      const classified = classifyClinicalAiError(
+        err,
+        'Failed to run AI analysis for this X-ray.'
+      )
       setPredictionState((prev) => ({
         ...prev,
         loading: false,
-        status: preserved ? 'complete' : data?.status || 'unavailable',
+        status: preserved
+          ? 'complete'
+          : classified.category === 'request_validation'
+            ? prev.status
+            : data?.status || 'unavailable',
         data: preserved || prev.data,
-        error: getApiErrorMessage(err, 'Failed to run AI analysis for this X-ray.'),
+        error: classified.message,
+        errorCategory: classified.category,
       }))
     }
   }

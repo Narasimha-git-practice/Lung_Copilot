@@ -26,13 +26,131 @@ export function revokeRegisteredObjectUrl(url) {
   activeObjectUrls.delete(url)
 }
 
+const RAW_TECHNICAL_ERROR_PATTERN =
+  /syntaxerror|unexpected token|entity\.parse\.failed|econnrefused|econnreset|etimedout|enotfound|cast to objectid|buffering timed out|request failed with status code|network error|\n\s*at\s+/i
+
+const REQUEST_VALIDATION_CODES = new Set([
+  'INVALID_JSON_BODY',
+  'INVALID_SCAN_ID',
+  'INVALID_TARGET_CLASS',
+  'VALIDATION_ERROR',
+  'INVALID_IMAGE_BUFFER',
+])
+
+const ML_FAILURE_CODES = new Set([
+  'AI_SERVICE_TIMEOUT',
+  'AI_SERVICE_UNAVAILABLE',
+  'AI_PROVIDER_FAILED',
+  'INVALID_PREDICTION_RESPONSE',
+  'INVALID_HEATMAP_RESPONSE',
+  'INFERENCE_FAILED',
+  'GRADCAM_FAILED',
+])
+
+/**
+ * Classifies clinical AI / API errors cleanly into request_validation vs ml_service_failure
+ * vs authorization vs not_found vs network, and sanitizes raw technical error strings so
+ * parser/network internals never leak into the clinical UI.
+ */
+export function classifyClinicalAiError(err, fallback = 'Unable to complete AI analysis right now.') {
+  const httpStatus = err?.response?.status
+  const errObj = err?.response?.data?.error
+  const code = errObj?.code || ''
+  const backendCategory = errObj?.category || ''
+  const rawMessage = errObj?.message || err?.response?.data?.message || ''
+
+  const isTimeout =
+    code === 'AI_SERVICE_TIMEOUT' ||
+    err?.code === 'ECONNABORTED' ||
+    err?.code === 'ERR_CANCELED' ||
+    httpStatus === 504
+
+  if (
+    backendCategory === 'request_validation' ||
+    REQUEST_VALIDATION_CODES.has(code) ||
+    httpStatus === 400 ||
+    httpStatus === 422
+  ) {
+    let message = 'The analysis request could not be validated. Please refresh and try again.'
+    if (code === 'INVALID_JSON_BODY') {
+      message = 'The analysis request format was invalid. Please refresh the page and retry.'
+    } else if (code === 'INVALID_TARGET_CLASS') {
+      message = 'Please select a supported lung condition before generating a Grad-CAM heatmap.'
+    } else if (code === 'INVALID_SCAN_ID') {
+      message = 'The selected chest X-ray identifier is invalid.'
+    } else if (rawMessage && !RAW_TECHNICAL_ERROR_PATTERN.test(rawMessage)) {
+      message = rawMessage
+    }
+    return { category: 'request_validation', code, message }
+  }
+
+  if (httpStatus === 401 || httpStatus === 403) {
+    return {
+      category: 'authorization',
+      code,
+      message:
+        httpStatus === 401
+          ? 'Your session has expired. Please sign in again.'
+          : 'You do not have permission to perform this action on the selected study.',
+    }
+  }
+
+  if (httpStatus === 404 || code === 'FILE_NOT_FOUND' || code === 'SCAN_NOT_FOUND') {
+    return {
+      category: 'not_found',
+      code,
+      message: 'The chest X-ray record or image file could not be found.',
+    }
+  }
+
+  if (isTimeout) {
+    return {
+      category: 'ml_service_failure',
+      code: code || 'AI_SERVICE_TIMEOUT',
+      message: 'The AI analysis service timed out while processing this radiograph. Please try again.',
+    }
+  }
+
+  if (
+    backendCategory === 'ml_service_failure' ||
+    ML_FAILURE_CODES.has(code) ||
+    httpStatus === 502 ||
+    httpStatus === 503
+  ) {
+    let message = 'The AI analysis service is temporarily unavailable.'
+    if (code === 'INVALID_PREDICTION_RESPONSE') {
+      message =
+        'The AI inference service returned an incomplete or invalid prediction format, so no scores were saved.'
+    } else if (code === 'INVALID_HEATMAP_RESPONSE') {
+      message = 'The AI visualization service returned an invalid heatmap image.'
+    } else if (code === 'AI_PROVIDER_FAILED' || code === 'GRADCAM_FAILED' || httpStatus === 502) {
+      message =
+        'The AI model service could not process this radiograph image. Please verify the study format or try again.'
+    } else if (code === 'AI_SERVICE_UNAVAILABLE' || httpStatus === 503) {
+      message =
+        'The AI inference service is temporarily unavailable. Your radiograph remains safely stored for physician review.'
+    }
+    return { category: 'ml_service_failure', code, message }
+  }
+
+  if (!err?.response) {
+    return {
+      category: 'network',
+      code: err?.code || 'NETWORK_ERROR',
+      message: 'Unable to reach the clinical backend server. Please check your connection and retry.',
+    }
+  }
+
+  if (rawMessage && !RAW_TECHNICAL_ERROR_PATTERN.test(rawMessage) && (httpStatus || 500) < 500) {
+    return { category: 'error', code, message: rawMessage }
+  }
+
+  return { category: 'error', code, message: fallback }
+}
+
 export function getApiErrorMessage(err, fallback = 'Request failed. Please try again.') {
-  return (
-    err?.response?.data?.error?.message ||
-    err?.response?.data?.message ||
-    err?.message ||
-    fallback
-  )
+  const classified = classifyClinicalAiError(err, fallback)
+  return classified.message
 }
 
 export function clearClientSessionCaches() {
@@ -154,7 +272,7 @@ export const authApi = {
   config: () => api.get('/v1/auth/config'),
   login: (credentials) => api.post('/v1/auth/login', credentials),
   register: (data) => api.post('/v1/auth/register', data),
-  seed: () => api.post('/v1/auth/seed'),
+  seed: () => api.post('/v1/auth/seed', {}),
   me: () => api.get('/v1/auth/me'),
   updateProfile: (data) => api.put('/v1/auth/profile', data),
   listDoctors: (params = {}) => api.get('/v1/auth/doctors', { params }),
@@ -208,13 +326,13 @@ export const examinationRequestsApi = {
   get: (id, config = {}) => api.get(`/v1/examination-requests/${encodeURIComponent(id)}`, config),
   respond: (id, data) => api.patch(`/v1/examination-requests/${encodeURIComponent(id)}/respond`, data),
   attachScan: (id, scanId) => api.patch(`/v1/examination-requests/${encodeURIComponent(id)}/attach-scan`, { scanId }),
-  complete: (id) => api.patch(`/v1/examination-requests/${encodeURIComponent(id)}/complete`),
+  complete: (id) => api.patch(`/v1/examination-requests/${encodeURIComponent(id)}/complete`, {}),
 }
 
 export const notificationsApi = {
   list: (params = {}, config = {}) => api.get('/v1/notifications', { params, ...config }),
-  markRead: (id) => api.patch(`/v1/notifications/${encodeURIComponent(id)}/read`),
-  markAllRead: () => api.patch('/v1/notifications/read-all'),
+  markRead: (id) => api.patch(`/v1/notifications/${encodeURIComponent(id)}/read`, {}),
+  markAllRead: () => api.patch('/v1/notifications/read-all', {}),
   delete: (id) => api.delete(`/v1/notifications/${encodeURIComponent(id)}`),
 }
 
@@ -224,7 +342,7 @@ export const reportsApi = {
   get: (id, config = {}) => api.get(`/v1/reports/${encodeURIComponent(id)}`, config),
   update: (id, data) => api.put(`/v1/reports/${encodeURIComponent(id)}`, data),
   finalize: (id, data = {}) => api.patch(`/v1/reports/${encodeURIComponent(id)}/finalize`, data),
-  release: (id) => api.patch(`/v1/reports/${encodeURIComponent(id)}/release`),
+  release: (id) => api.patch(`/v1/reports/${encodeURIComponent(id)}/release`, {}),
 }
 
 export const adminApi = {
@@ -232,7 +350,7 @@ export const adminApi = {
   listDoctors: (params = {}) => api.get('/v1/admin/doctors', { params }),
   createDoctor: (data) => api.post('/v1/admin/doctors', data),
   updateDoctor: (id, data) => api.put(`/v1/admin/doctors/${encodeURIComponent(id)}`, data),
-  toggleDoctorStatus: (id) => api.patch(`/v1/admin/doctors/${encodeURIComponent(id)}/toggle-status`),
+  toggleDoctorStatus: (id) => api.patch(`/v1/admin/doctors/${encodeURIComponent(id)}/toggle-status`, {}),
   listPatients: (params = {}) => api.get('/v1/admin/patients', { params }),
   auditLogs: (params = {}) => api.get('/v1/admin/audit-logs', { params }),
   getSettings: () => api.get('/v1/admin/settings'),
@@ -251,7 +369,7 @@ export const predictionsApi = {
     return res
   },
   run: (scanId) =>
-    api.post(`/v1/predictions/${encodeURIComponent(scanId)}`, null, {
+    api.post(`/v1/predictions/${encodeURIComponent(scanId)}`, {}, {
       timeout: alignedAiTimeoutMs,
     }),
   get: (scanId, config = {}) => api.get(`/v1/predictions/${encodeURIComponent(scanId)}`, config),

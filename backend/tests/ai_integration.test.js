@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import express from 'express';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import multer from 'multer';
 import request from 'supertest';
+import axios from '../../frontend/node_modules/axios/index.js';
 import app from '../src/app.js';
 import config from '../src/config/index.js';
 import { connectDB, closeDB, getGridFSBucket } from '../src/config/db.js';
@@ -616,4 +620,77 @@ test('RBAC & SELF-ANALYSIS BOUNDARIES: Blocks cross-patient/unassigned doctor AI
       impression: 'Self attempt',
     });
   assert.equal(patCreateRep.status, 403);
+});
+
+test('AXIOS REGRESSION & ERROR DISTINCTION: Empty object {} passes strict JSON parsing; null fails as request_validation distinct from ml_service_failure', async () => {
+  config.aiServices.densenetUrl = `${providerBaseUrl}/predict`;
+  config.aiServices.gradcamUrl = `${providerBaseUrl}/gradcam`;
+  config.aiServices.timeoutMs = 5000;
+  config.aiServices.retries = 0;
+  predictHandler = null;
+
+  // Verify frontend api.js no longer sends null in predictionsApi.run()
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const frontendApiSource = await fs.readFile(
+    path.resolve(testDir, '../../frontend/src/services/api.js'),
+    'utf8'
+  );
+  const runBlockMatch = frontendApiSource.match(/run:\s*\([^)]*\)\s*=>[\s\S]{0,160}/);
+  assert.ok(runBlockMatch, 'predictionsApi.run definition should exist');
+  assert.match(runBlockMatch[0], /\{\}/, 'predictionsApi.run should pass {} body');
+  assert.doesNotMatch(runBlockMatch[0], /,\s*null\s*,/, 'predictionsApi.run must not pass null body');
+
+  // Spin up ephemeral Express HTTP server so actual Axios JSON serialization & headers run over TCP
+  const apiServer = await new Promise((resolve) => {
+    const srv = app.listen(0, '127.0.0.1', () => resolve(srv));
+  });
+
+  try {
+    const port = apiServer.address().port;
+    const axiosClient = axios.create({
+      baseURL: `http://127.0.0.1:${port}/api`,
+      timeout: 15000,
+      proxy: false,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${doc1Token}`,
+      },
+      validateStatus: () => true,
+    });
+
+    // 1. Regression check: strict JSON parser rejects literal "null" serialized by Axios
+    const hitsBeforeNull = predictHits;
+    const nullRes = await axiosClient.post(`/v1/predictions/${pat1ScanId}`, null);
+    assert.equal(nullRes.status, 400);
+    assert.equal(nullRes.data.error.code, 'INVALID_JSON_BODY');
+    assert.equal(nullRes.data.error.category, 'request_validation');
+    assert.doesNotMatch(nullRes.data.error.message, /Unexpected token|SyntaxError/i);
+    assert.equal(predictHits, hitsBeforeNull, 'Strict JSON rejection must happen before invoking ML provider');
+
+    // 2. Fixed frontend request shape: {} body succeeds with 200 and persists all 4 diseases
+    const okRes = await axiosClient.post(`/v1/predictions/${pat1ScanId}`, {});
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.data.success, true);
+    assert.equal(okRes.data.status, 'complete');
+    assert.equal(okRes.data.prediction.conditions.length, 4);
+
+    // 3. Invalid request parameter returns category='request_validation' (distinct from ML service failures)
+    const badParamRes = await axiosClient.post(`/v1/predictions/${pat1ScanId}/gradcam`, {
+      targetClass: 'UnsupportedDisease',
+    });
+    assert.equal(badParamRes.status, 400);
+    assert.equal(badParamRes.data.error.code, 'INVALID_TARGET_CLASS');
+    assert.equal(badParamRes.data.error.category, 'request_validation');
+
+    // 4. Upstream ML provider failure returns 502 with category='ml_service_failure'
+    config.aiServices.densenetUrl = `${providerBaseUrl}/predict`;
+    predictHandler = (_req, res) => res.json({ broken: true });
+    const mlFailRes = await axiosClient.post(`/v1/predictions/${pat1ScanId}`, {});
+    assert.equal(mlFailRes.status, 502);
+    assert.equal(mlFailRes.data.error.code, 'INVALID_PREDICTION_RESPONSE');
+    assert.equal(mlFailRes.data.error.category, 'ml_service_failure');
+  } finally {
+    predictHandler = null;
+    await new Promise((resolve) => apiServer.close(resolve));
+  }
 });

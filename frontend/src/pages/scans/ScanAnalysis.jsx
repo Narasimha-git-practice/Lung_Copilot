@@ -10,7 +10,12 @@ import { useParams, useNavigate, Link } from 'react-router-dom'
 import {
   Loader2, FileText, Activity, MessageSquare, RefreshCw, ShieldAlert, ArrowLeft,
 } from 'lucide-react'
-import { scansApi, predictionsApi, getApiErrorMessage } from '../../services/api'
+import {
+  scansApi,
+  predictionsApi,
+  classifyClinicalAiError,
+  getApiErrorMessage,
+} from '../../services/api'
 import { useAuth } from '../../context/AuthContext'
 import { usePageHeader } from '../../components/common/PageHeaderContext'
 import RadiographViewport from '../../components/scans/RadiographViewport'
@@ -62,6 +67,7 @@ export default function ScanAnalysis({ scanIdOverride, patientIdContext }) {
     supportedLabels: SUPPORTED_DISEASES,
     message: '',
     error: '',
+    errorCategory: '',
   })
 
   const [gradcamConfigured, setGradcamConfigured] = useState(false)
@@ -123,13 +129,18 @@ export default function ScanAnalysis({ scanIdOverride, patientIdContext }) {
       }
 
       if (predRes?._isNetworkError) {
+        const classified = classifyClinicalAiError(
+          predRes.err,
+          'Unable to reach prediction service.'
+        )
         setPredictionState({
           loading: false,
-          status: 'unavailable',
+          status: classified.category === 'request_validation' ? 'not_run' : 'unavailable',
           data: scanDoc.prediction?.processedAt ? scanDoc.prediction : null,
           supportedLabels: SUPPORTED_DISEASES,
           message: '',
-          error: getApiErrorMessage(predRes.err, 'Unable to reach prediction service.'),
+          error: classified.message,
+          errorCategory: classified.category,
         })
       } else {
         setPredictionState({
@@ -139,6 +150,7 @@ export default function ScanAnalysis({ scanIdOverride, patientIdContext }) {
           supportedLabels: predRes.data?.supportedLabels || SUPPORTED_DISEASES,
           message: predRes.data?.message || '',
           error: predRes.data?.lastInferenceError || '',
+          errorCategory: predRes.data?.errorCategory || '',
         })
         if (typeof predRes.data?.gradcamConfigured === 'boolean') {
           setGradcamConfigured(predRes.data.gradcamConfigured)
@@ -167,7 +179,7 @@ export default function ScanAnalysis({ scanIdOverride, patientIdContext }) {
   }, [scanId, loadStudy])
 
   const handleRunAnalysis = async () => {
-    setPredictionState((prev) => ({ ...prev, loading: true, error: '' }))
+    setPredictionState((prev) => ({ ...prev, loading: true, error: '', errorCategory: '' }))
     try {
       const res = await predictionsApi.run(scan._id)
       const nextStatus = res.data?.status || 'not_configured'
@@ -178,6 +190,7 @@ export default function ScanAnalysis({ scanIdOverride, patientIdContext }) {
         supportedLabels: res.data?.supportedLabels || SUPPORTED_DISEASES,
         message: res.data?.message || '',
         error: '',
+        errorCategory: '',
       })
       if (nextStatus === 'complete') {
         loadStudy()
@@ -185,12 +198,21 @@ export default function ScanAnalysis({ scanIdOverride, patientIdContext }) {
     } catch (err) {
       const data = err.response?.data
       const preserved = data?.preservedPreviousPrediction ? data?.prediction : null
+      const classified = classifyClinicalAiError(
+        err,
+        'Unable to run AI analysis for this radiograph.'
+      )
       setPredictionState((prev) => ({
         ...prev,
         loading: false,
-        status: preserved ? 'complete' : data?.status || 'unavailable',
+        status: preserved
+          ? 'complete'
+          : classified.category === 'request_validation'
+            ? prev.status
+            : data?.status || 'unavailable',
         data: preserved || prev.data,
-        error: getApiErrorMessage(err, 'Network or server error contacting AI prediction endpoint.'),
+        error: classified.message,
+        errorCategory: classified.category,
       }))
     }
   }

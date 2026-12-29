@@ -170,7 +170,7 @@ predictionsRouter.get('/:scanId', async (req, res, next) => {
   try {
     if (!isValidObjectId(req.params.scanId)) {
       return res.status(400).json({
-        error: { code: 'INVALID_SCAN_ID', message: 'Invalid scan ID format.' },
+        error: { code: 'INVALID_SCAN_ID', category: 'request_validation', message: 'Invalid scan ID format.' },
       });
     }
 
@@ -226,6 +226,10 @@ predictionsRouter.get('/:scanId', async (req, res, next) => {
       uploadStatus: scan.fileId ? 'stored' : 'missing',
       inferenceStatus,
       lastInferenceError: scan.inferenceError || null,
+      errorCategory:
+        inferenceStatus === 'failed' || inferenceStatus === 'unavailable'
+          ? 'ml_service_failure'
+          : null,
       gradcamConfigured: cfg.gradcamConfigured,
       gradcamStatus:
         heatmaps.some((h) => !h.isStale)
@@ -400,6 +404,7 @@ predictionsRouter.post(
               prediction: previousPrediction,
               error: {
                 code: errCode,
+                category: 'ml_service_failure',
                 message: err.message || 'Inference service failed.',
               },
             },
@@ -425,7 +430,7 @@ predictionsRouter.get('/:scanId/gradcam', async (req, res, next) => {
   try {
     if (!isValidObjectId(req.params.scanId)) {
       return res.status(400).json({
-        error: { code: 'INVALID_SCAN_ID', message: 'Invalid scan ID format.' },
+        error: { code: 'INVALID_SCAN_ID', category: 'request_validation', message: 'Invalid scan ID format.' },
       });
     }
 
@@ -434,6 +439,7 @@ predictionsRouter.get('/:scanId/gradcam', async (req, res, next) => {
       return res.status(400).json({
         error: {
           code: 'INVALID_TARGET_CLASS',
+          category: 'request_validation',
           message: `Invalid targetClass "${targetClass}". Supported classes: ${SUPPORTED_CONDITIONS.join(', ')}.`,
         },
       });
@@ -539,6 +545,7 @@ predictionsRouter.post(
         return res.status(400).json({
           error: {
             code: 'INVALID_TARGET_CLASS',
+            category: 'request_validation',
             message: `targetClass is required and must be one of: ${SUPPORTED_CONDITIONS.join(', ')}.`,
           },
         });
@@ -727,6 +734,7 @@ predictionsRouter.post(
               status: errStatus,
               error: {
                 code: errCode,
+                category: 'ml_service_failure',
                 message: err.message || 'Grad-CAM generation failed.',
               },
             },

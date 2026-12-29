@@ -36,8 +36,8 @@ app.use(
   })
 );
 
-// Body parsers
-app.use(express.json({ limit: '20mb' }));
+// Body parsers (keep strict JSON object/array parsing)
+app.use(express.json({ limit: '20mb', strict: true }));
 app.use(express.urlencoded({ extended: true, limit: '20mb' }));
 
 // Logging in non-test environments

@@ -74,22 +74,41 @@ export default function PredictionScoresCard({
         </div>
       )}
 
-      {(predictionState.status === 'failed' || predictionState.status === 'unavailable') && (
-        <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 space-y-1.5 text-xs text-rose-900">
-          <p className="font-bold">
-            {predictionState.status === 'unavailable'
-              ? 'AI Service Temporarily Unavailable'
-              : 'AI Prediction Validation Failed'}
-          </p>
-          <p>{predictionState.error || predictionState.message || 'Unable to obtain valid predictions.'}</p>
+      {predictionState.error && predictionState.errorCategory === 'request_validation' && (
+        <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 space-y-1.5 text-xs text-amber-950">
+          <p className="font-bold">Analysis Request Needs Attention</p>
+          <p>{predictionState.error}</p>
         </div>
       )}
 
-      {predictionState.error && predictionState.status === 'complete' && (
-        <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
-          Latest retry failed ({predictionState.error}). Preserving the previous validated prediction below.
-        </div>
-      )}
+      {(predictionState.status === 'failed' || predictionState.status === 'unavailable') &&
+        predictionState.errorCategory !== 'request_validation' && (
+          <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 space-y-1.5 text-xs text-rose-900">
+            <p className="font-bold">
+              {predictionState.status === 'unavailable'
+                ? 'AI Service Temporarily Unavailable'
+                : 'AI Prediction Validation Failed'}
+            </p>
+            <p>{predictionState.error || predictionState.message || 'Unable to obtain valid predictions.'}</p>
+          </div>
+        )}
+
+      {predictionState.error &&
+        predictionState.status === 'complete' &&
+        predictionState.errorCategory !== 'request_validation' && (
+          <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+            Latest retry failed ({predictionState.error}). Preserving the previous validated prediction below.
+          </div>
+        )}
+
+      {predictionState.error &&
+        !['failed', 'unavailable', 'complete'].includes(predictionState.status) &&
+        predictionState.errorCategory !== 'request_validation' && (
+          <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 space-y-1.5 text-xs text-rose-900">
+            <p className="font-bold">Unable to Run AI Analysis</p>
+            <p>{predictionState.error}</p>
+          </div>
+        )}
 
       {predictionState.status === 'not_run' && (
         <div className="p-4 rounded-xl bg-warm-50 border border-warm-200 text-xs text-text-secondary">
