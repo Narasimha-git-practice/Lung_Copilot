@@ -26,14 +26,25 @@ export function revokeRegisteredObjectUrl(url) {
   activeObjectUrls.delete(url)
 }
 
+export function getApiErrorMessage(err, fallback = 'Request failed. Please try again.') {
+  return (
+    err?.response?.data?.error?.message ||
+    err?.response?.data?.message ||
+    err?.message ||
+    fallback
+  )
+}
+
 export function clearClientSessionCaches() {
   for (const url of Array.from(activeObjectUrls)) {
     revokeRegisteredObjectUrl(url)
   }
   try {
+    sessionStorage.removeItem('access_token')
+    sessionStorage.removeItem('user')
+    sessionStorage.clear()
     localStorage.removeItem('access_token')
     localStorage.removeItem('user')
-    sessionStorage.clear()
   } catch {
     // ignore storage errors
   }
@@ -47,10 +58,10 @@ const api = axios.create({
   },
 })
 
-// Attach Bearer token from session storage/localStorage (never in URLs)
+// Attach Bearer token from per-tab sessionStorage (prevents multi-tab role overwrites)
 api.interceptors.request.use(
   (config) => {
-    const token = localStorage.getItem('access_token')
+    const token = sessionStorage.getItem('access_token')
     if (token) {
       config.headers.Authorization = `Bearer ${token}`
     }

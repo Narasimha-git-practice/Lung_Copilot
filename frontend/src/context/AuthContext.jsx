@@ -1,17 +1,17 @@
 import { createContext, useContext, useState, useEffect, useCallback } from 'react'
-import { authApi, clearClientSessionCaches } from '../services/api'
+import { authApi, clearClientSessionCaches, getApiErrorMessage } from '../services/api'
 
 const AuthContext = createContext(null)
 
 export function AuthProvider({ children }) {
-  // Keep user PII/clinical attributes in memory rather than persistent localStorage
+  // Keep auth token per browser tab (sessionStorage) and user PII/clinical attributes in memory
   const [user, setUser] = useState(null)
-  const [token, setToken] = useState(() => localStorage.getItem('access_token'))
+  const [token, setToken] = useState(() => sessionStorage.getItem('access_token'))
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
 
   const verifySession = useCallback(async () => {
-    const storedToken = localStorage.getItem('access_token')
+    const storedToken = sessionStorage.getItem('access_token')
     if (!storedToken) {
       setUser(null)
       setToken(null)
@@ -49,15 +49,12 @@ export function AuthProvider({ children }) {
       const { token: receivedToken, user: receivedUser } = response.data
 
       clearClientSessionCaches()
-      localStorage.setItem('access_token', receivedToken)
+      sessionStorage.setItem('access_token', receivedToken)
       setToken(receivedToken)
       setUser(receivedUser)
       return { success: true, user: receivedUser }
     } catch (err) {
-      const message =
-        err.response?.data?.error?.message ||
-        err.response?.data?.message ||
-        'Authentication failed. Please check your credentials.'
+      const message = getApiErrorMessage(err, 'Authentication failed. Please check your credentials.')
       setError(message)
       return { success: false, error: message }
     }
@@ -70,15 +67,12 @@ export function AuthProvider({ children }) {
       const { token: receivedToken, user: receivedUser } = response.data
 
       clearClientSessionCaches()
-      localStorage.setItem('access_token', receivedToken)
+      sessionStorage.setItem('access_token', receivedToken)
       setToken(receivedToken)
       setUser(receivedUser)
       return { success: true, user: receivedUser }
     } catch (err) {
-      const message =
-        err.response?.data?.error?.message ||
-        err.response?.data?.message ||
-        'Registration failed. Please check the provided information.'
+      const message = getApiErrorMessage(err, 'Registration failed. Please check the provided information.')
       setError(message)
       return { success: false, error: message }
     }

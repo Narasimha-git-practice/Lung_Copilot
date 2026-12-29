@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import {
   Check, X, AlertCircle, RefreshCw, FolderOpen, Eye,
 } from 'lucide-react'
-import { examinationRequestsApi } from '../../services/api'
+import { examinationRequestsApi, getApiErrorMessage } from '../../services/api'
 import { usePageHeader } from '../../components/common/PageHeaderContext'
 import AccessibleModal from '../../components/common/AccessibleModal'
 
@@ -19,6 +19,13 @@ export default function PatientRequests() {
   const [doctorNotes, setDoctorNotes] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [feedback, setFeedback] = useState(null)
+  const [modalError, setModalError] = useState('')
+
+  const closeResponseModal = useCallback(() => {
+    setSelectedRequest(null)
+    setActionType(null)
+    setModalError('')
+  }, [])
 
   const fetchRequests = useCallback(async (signal) => {
     setLoading(true)
@@ -53,9 +60,10 @@ export default function PatientRequests() {
   }, [fetchRequests])
 
   const handleRespond = async () => {
-    if (!selectedRequest || !actionType) return
+    if (!selectedRequest || !actionType || submitting) return
     setSubmitting(true)
     setFeedback(null)
+    setModalError('')
 
     try {
       const res = await examinationRequestsApi.respond(selectedRequest._id, {
@@ -71,13 +79,16 @@ export default function PatientRequests() {
         setSelectedRequest(null)
         setActionType(null)
         setDoctorNotes('')
+        setModalError('')
         fetchRequests()
         window.dispatchEvent(new Event('notifications:updated'))
       }
     } catch (err) {
+      const msg = getApiErrorMessage(err, 'Failed to respond to request.')
+      setModalError(msg)
       setFeedback({
         type: 'error',
-        text: err.response?.data?.message || 'Failed to respond to request.',
+        text: msg,
       })
     } finally {
       setSubmitting(false)
@@ -95,7 +106,7 @@ export default function PatientRequests() {
     } catch (err) {
       setFeedback({
         type: 'error',
-        text: err.response?.data?.message || 'Failed to mark examination complete.',
+        text: getApiErrorMessage(err, 'Failed to mark examination complete.'),
       })
     }
   }
@@ -224,6 +235,7 @@ export default function PatientRequests() {
                             setSelectedRequest(req)
                             setActionType('accept')
                             setDoctorNotes('')
+                            setModalError('')
                           }}
                           className="btn-primary min-h-[40px] text-xs px-3.5"
                         >
@@ -236,6 +248,7 @@ export default function PatientRequests() {
                             setSelectedRequest(req)
                             setActionType('reject')
                             setDoctorNotes('')
+                            setModalError('')
                           }}
                           className="btn-outline min-h-[40px] text-xs px-3.5"
                           style={{ color: 'var(--color-error)', borderColor: '#FECACA' }}
@@ -289,20 +302,14 @@ export default function PatientRequests() {
       {/* Response Modal */}
       <AccessibleModal
         isOpen={Boolean(selectedRequest)}
-        onClose={() => {
-          setSelectedRequest(null)
-          setActionType(null)
-        }}
+        onClose={closeResponseModal}
         title={actionType === 'accept' ? 'Accept Examination Request' : 'Reject Examination Request'}
         subtitle={`Patient: ${selectedRequest?.patientProfile?.name || selectedRequest?.patient?.name || ''}`}
         footer={
           <>
             <button
               type="button"
-              onClick={() => {
-                setSelectedRequest(null)
-                setActionType(null)
-              }}
+              onClick={closeResponseModal}
               className="btn-secondary min-h-[44px] text-sm"
             >
               Cancel
@@ -323,13 +330,22 @@ export default function PatientRequests() {
         }
       >
         <div className="space-y-4">
+          {modalError && (
+            <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 text-xs rounded-xl flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 flex-shrink-0" />
+              <span>{modalError}</span>
+            </div>
+          )}
           <div className="p-3 rounded-xl bg-warm-50 border border-warm-200 text-xs">
             <p className="font-semibold text-forest mb-1">Submitted Reason</p>
             <p className="text-text-secondary">{selectedRequest?.reason}</p>
           </div>
           <div>
-            <label className="input-label">Clinical Note / Instructions (Optional)</label>
+            <label htmlFor="doctor-response-notes" className="input-label">
+              Clinical Note / Instructions (Optional)
+            </label>
             <textarea
+              id="doctor-response-notes"
               rows={3}
               placeholder={
                 actionType === 'accept'

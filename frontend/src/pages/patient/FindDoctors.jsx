@@ -78,6 +78,10 @@ export default function FindDoctors() {
     }
   }
 
+  const closeModal = useCallback(() => {
+    setSelectedDoctor(null)
+  }, [])
+
   return (
     <div className="p-4 sm:p-6 space-y-5 max-w-5xl animate-fade-in">
       {/* Search & Department Filter */}
@@ -192,7 +196,7 @@ export default function FindDoctors() {
       {/* Request Modal */}
       <AccessibleModal
         isOpen={Boolean(selectedDoctor)}
-        onClose={() => setSelectedDoctor(null)}
+        onClose={closeModal}
         title="Send Examination Request"
         subtitle={
           selectedDoctor
@@ -201,7 +205,7 @@ export default function FindDoctors() {
         }
         footer={
           <>
-            <button type="button" onClick={() => setSelectedDoctor(null)} className="btn-secondary min-h-[44px] text-sm">
+            <button type="button" onClick={closeModal} className="btn-secondary min-h-[44px] text-sm">
               Cancel
             </button>
             <button
@@ -223,8 +227,11 @@ export default function FindDoctors() {
             </div>
           )}
           <div>
-            <label className="input-label">Symptoms / Reason for Examination * (min 10 characters)</label>
+            <label htmlFor="patient-request-reason" className="input-label">
+              Symptoms / Reason for Examination * (min 10 characters)
+            </label>
             <textarea
+              id="patient-request-reason"
               rows={4}
               required
               minLength={10}

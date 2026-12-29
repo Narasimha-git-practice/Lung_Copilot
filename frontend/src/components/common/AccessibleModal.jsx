@@ -19,6 +19,11 @@ export default function AccessibleModal({
 }) {
   const dialogRef = useRef(null)
   const previousFocusRef = useRef(null)
+  const onCloseRef = useRef(onClose)
+
+  useEffect(() => {
+    onCloseRef.current = onClose
+  }, [onClose])
 
   useEffect(() => {
     if (!isOpen) return undefined
@@ -27,6 +32,13 @@ export default function AccessibleModal({
     const container = dialogRef.current
     const focusTimer = setTimeout(() => {
       if (!container) return
+      const firstField = container.querySelector(
+        'input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled])'
+      )
+      if (firstField) {
+        firstField.focus()
+        return
+      }
       const focusables = container.querySelectorAll(FOCUSABLE_SELECTOR)
       if (focusables.length > 0) {
         focusables[0].focus()
@@ -38,7 +50,7 @@ export default function AccessibleModal({
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') {
         e.stopPropagation()
-        onClose()
+        onCloseRef.current?.()
         return
       }
       if (e.key === 'Tab' && container) {
@@ -67,7 +79,7 @@ export default function AccessibleModal({
         previousFocusRef.current.focus()
       }
     }
-  }, [isOpen, onClose])
+  }, [isOpen])
 
   if (!isOpen) return null
 
